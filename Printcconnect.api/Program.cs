@@ -4,6 +4,7 @@ using PrintConnect.domain.entities;
 using PrintConnect.domain.Entities;
 using PrintConnect.infrastructure.Data;
 using Printcconnect.api.Provisioning;
+using Printcconnect.api.Sales;
 using Printcconnect.api.Security;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -28,6 +29,8 @@ builder.Services.AddOpenApi();
 
 // 3. Register the Tenant Factory
 builder.Services.AddScoped<ITenantCrmDbContextFactory, TenantCrmDbContextFactory>();
+builder.Services.AddScoped<SalesService>();       // Phase 8B
+builder.Services.AddScoped<InventoryLedger>();    // Phase 8B
 
 var app = builder.Build();
 
@@ -279,58 +282,80 @@ tenant.MapGet("/customers", async (
     return Results.Ok(await tenantDb.Customers.ToListAsync());
 });
 
+// Phase 8B: a new sale is created as a completed ("Paid") order and deducts stock atomically.
+// 400 = invalid request, 409 = insufficient stock (with requested/available per product).
+// Nothing is written unless every line can be fulfilled. See Sales/SalesService.cs.
 tenant.MapPost("/orders", async (
-    int companyId, CreateOrderRequest request, ITenantCrmDbContextFactory tenantFactory) =>
+    int companyId, CreateOrderRequest request, ITenantCrmDbContextFactory tenantFactory,
+    SalesService sales, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    var items = (request.Items ?? []).Select(i => (i.ProductId, i.Quantity)).ToList();
 
-    var customer = await tenantDb.Customers.FindAsync(request.CustomerId);
-    if (customer == null) return Results.BadRequest("Customer not found.");
+    var result = await sales.CreateCompletedSaleAsync(tenantDb, request.CustomerId, items,
+        request.ClientRequestId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
 
-    var order = new Order
+    return result switch
     {
-        CustomerId = request.CustomerId,
-        OrderDate = DateTime.UtcNow,
-        Status = "Paid"
-    };
-
-    decimal totalAmount = 0;
-
-    foreach (var item in request.Items)
-    {
-        var product = await tenantDb.Products.FindAsync(item.ProductId);
-        if (product == null) return Results.BadRequest($"Product with ID {item.ProductId} not found.");
-
-        order.OrderItems.Add(new OrderItem
+        SaleResult.Created c => Results.Ok(new
         {
-            ProductId = product.ProductId,
-            Quantity = item.Quantity,
-            UnitPrice = product.UnitPrice
-        });
-
-        totalAmount += product.UnitPrice * item.Quantity;
-    }
-
-    order.TotalAmount = totalAmount;
-
-    tenantDb.Orders.Add(order);
-    await tenantDb.SaveChangesAsync();
-
-    return Results.Ok(new { Message = "Order created successfully!", OrderId = order.OrderId, TotalAmount = order.TotalAmount });
+            Message = "Order created successfully!", c.OrderId, c.TotalAmount, c.Status, Duplicate = false,
+            Items = c.Lines.Select(l => new { l.ProductId, l.Quantity, l.UnitPrice, l.RemainingStock })
+        }),
+        SaleResult.Duplicate d => Results.Ok(new
+        {
+            Message = "This order was already submitted; no additional stock was deducted.",
+            d.OrderId, d.TotalAmount, d.Status, Duplicate = true
+        }),
+        SaleResult.InsufficientStock s => Results.Json(new
+        {
+            Error = "InsufficientStock", s.Message,
+            Items = s.Lines.Select(l => new { l.ProductId, l.ProductCode, l.ProductName, l.Requested, l.Available })
+        }, statusCode: StatusCodes.Status409Conflict),
+        SaleResult.Invalid v => Results.Json(new { Error = v.Code, v.Message, v.Details }, statusCode: StatusCodes.Status400BadRequest),
+        _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
+    };
 });
 
+// Phase 8B: projected to a DTO (the Phase 7 version returned entities and failed with a JSON reference cycle).
 tenant.MapGet("/orders", async (
     int companyId, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
-    var orders = await tenantDb.Orders
-        .Include(o => o.Customer)
-        .Include(o => o.OrderItems)
-            .ThenInclude(oi => oi.Product)
+    var orders = await tenantDb.Orders.AsNoTracking()
         .OrderByDescending(o => o.OrderDate)
+        .Select(o => new
+        {
+            o.OrderId, o.CustomerId, o.OrderDate, o.Status, o.TotalAmount,
+            Customer = o.Customer == null ? null : new { o.Customer.CustomerId, o.Customer.CustomerName },
+            OrderItems = o.OrderItems.Select(oi => new
+            {
+                oi.OrderItemId, oi.ProductId, oi.Quantity, oi.UnitPrice,
+                Product = oi.Product == null ? null : new { oi.Product.ProductCode, oi.Product.ProductName }
+            })
+        })
         .ToListAsync();
     return Results.Ok(orders);
 });
+
+// Phase 8B: stock movement history (audit). Manager/Admin.
+tenant.MapGet("/stock-movements", async (
+    int companyId, int? productId, int? orderId, int? take, ITenantCrmDbContextFactory factory) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var q = db.StockMovements.AsNoTracking().AsQueryable();
+    if (productId is int p) q = q.Where(m => m.ProductId == p);
+    if (orderId is int o) q = q.Where(m => m.OrderId == o);
+    return Results.Ok(await q.OrderByDescending(m => m.StockMovementId)
+        .Take(Math.Clamp(take ?? 200, 1, 1000))
+        .Select(m => new
+        {
+            m.StockMovementId, m.OccurredAt, m.ProductId, ProductCode = m.Product!.ProductCode, m.BranchId, m.Bucket,
+            m.MovementType, m.QuantityChange, m.QuantityBefore, m.QuantityAfter, m.OrderId, m.SourceType, m.SourceId,
+            m.PerformedByName, m.Reason
+        }).ToListAsync());
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
 tenant.MapPost("/suppliers", async (
     int companyId, Supplier supplier, ITenantCrmDbContextFactory tenantFactory) =>
@@ -348,19 +373,23 @@ tenant.MapGet("/suppliers", async (
     return Results.Ok(await tenantDb.Suppliers.ToListAsync());
 }).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
+// Phase 8B: stock changes go through InventoryLedger (transaction + StockMovement record).
 tenant.MapPost("/inventory", async (
-    int companyId, Inventory inventory, ITenantCrmDbContextFactory tenantFactory) =>
+    int companyId, Inventory inventory, ITenantCrmDbContextFactory tenantFactory,
+    InventoryLedger ledger, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
-    if (inventory.QuantityOnHand < 0 || inventory.ReorderLevel < 0)
-        return Results.BadRequest("Stock and reorder level cannot be negative.");
-    if (!await tenantDb.Products.AnyAsync(x => x.ProductId == inventory.ProductId))
-        return Results.NotFound("Product not found.");
-    var existingInventory = await tenantDb.Inventories.FirstOrDefaultAsync(x => x.ProductId == inventory.ProductId);
-    if (existingInventory != null) return Results.Conflict("Inventory exists. Use PUT /inventory/{productId} instead.");
-    tenantDb.Inventories.Add(inventory);
-    await tenantDb.SaveChangesAsync();
-    return Results.Ok(new { Message = "Inventory updated successfully!", InventoryId = inventory.InventoryId });
+    var me = await resolver.ResolveAsync(user);
+    var result = await ledger.SetStockAsync(tenantDb, inventory.ProductId, inventory.QuantityOnHand, inventory.ReorderLevel,
+        null, createOnly: true, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
+    return result switch
+    {
+        StockSetResult.Ok ok => Results.Ok(new { Message = "Inventory updated successfully!", ok.InventoryId }),
+        StockSetResult.Invalid v => Results.BadRequest(v.Message),
+        StockSetResult.NotFound n => Results.NotFound(n.Message),
+        StockSetResult.Conflict c => Results.Conflict(c.Message),
+        _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
+    };
 }).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
 
@@ -395,19 +424,21 @@ tenant.MapGet("/inventory", async (int companyId, ITenantCrmDbContextFactory fac
         x.LastUpdatedAt
     }).OrderBy(x => x.ProductName).ToListAsync());
 });
-tenant.MapPut("/inventory/{productId:int}", async (int companyId, int productId, InventoryUpdate request, ITenantCrmDbContextFactory factory) =>
+tenant.MapPut("/inventory/{productId:int}", async (int companyId, int productId, InventoryUpdate request, ITenantCrmDbContextFactory factory,
+    InventoryLedger ledger, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
 {
-    if (request.QuantityOnHand < 0 || request.ReorderLevel < 0)
-        return Results.BadRequest("Stock and reorder level cannot be negative.");
     await using var db = await factory.CreateAsync(companyId);
-    if (!await db.Products.AnyAsync(x => x.ProductId == productId && x.IsActive))
-        return Results.NotFound("Active product not found.");
-    var row = await db.Inventories.FirstOrDefaultAsync(x => x.ProductId == productId);
-    if (row == null) { row = new Inventory { ProductId = productId }; db.Inventories.Add(row); }
-    row.QuantityOnHand = request.QuantityOnHand;
-    row.ReorderLevel = request.ReorderLevel;
-    row.LastUpdatedAt = DateTime.UtcNow;
-    await db.SaveChangesAsync(); return Results.Ok(new { row.InventoryId, row.ProductId, row.QuantityOnHand, row.ReorderLevel });
+    var me = await resolver.ResolveAsync(user);
+    var result = await ledger.SetStockAsync(db, productId, request.QuantityOnHand, request.ReorderLevel,
+        request.Reason, createOnly: false, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
+    return result switch
+    {
+        StockSetResult.Ok ok => Results.Ok(new { ok.InventoryId, ok.ProductId, ok.QuantityOnHand, ok.ReorderLevel, ok.Change }),
+        StockSetResult.Invalid v => Results.BadRequest(v.Message),
+        StockSetResult.NotFound n => Results.NotFound(n.Message),
+        StockSetResult.Conflict c => Results.Conflict(c.Message),
+        _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
+    };
 }).RequireAuthorization(Policies.TenantManagerOrAdmin);
 tenant.MapGet("/inventory/summary", async (int companyId, ITenantCrmDbContextFactory factory) =>
 {
@@ -482,7 +513,8 @@ app.Run();
 
 // Records must stay at the very bottom
 public record CreateCompanyRequest(Company Company, CompanyDatabase CompanyDb);
-public record CreateOrderRequest(int CustomerId, List<CreateOrderItemRequest> Items);
+// Phase 8B: optional ClientRequestId = idempotency key (the desktop client always sends one).
+public record CreateOrderRequest(int CustomerId, List<CreateOrderItemRequest>? Items, Guid? ClientRequestId = null);
 public record CreateOrderItemRequest(int ProductId, int Quantity);
 public record UpdateStatusRequest(string Status);
-public record InventoryUpdate(decimal QuantityOnHand, decimal ReorderLevel);
+public record InventoryUpdate(decimal QuantityOnHand, decimal ReorderLevel, string? Reason = null);

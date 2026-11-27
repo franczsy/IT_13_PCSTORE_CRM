@@ -24,6 +24,12 @@ public partial class OrderForm : Form
     private readonly Label countLabel = CrmTheme.Label("Recent orders");
     private readonly List<Choice> customers = new();
     private readonly List<Choice> products = new();
+    // Phase 8B: available stock per product (from GET inventory), shown next to the estimated total.
+    private readonly Dictionary<int, decimal> stockByProduct = new();
+    // Phase 8B: idempotency key. Reused only when the same order is re-submitted after a network failure,
+    // so a retry can never deduct stock twice. Cleared after any definitive server answer.
+    private Guid? pendingRequestId;
+    private string? pendingRequestSignature;
 
     // UI-only additions: big total, grid state overlay, stat cards, customer-name lookup.
     private readonly Label totalValue = new() { Text = "₱0.00", AutoSize = true, ForeColor = CrmTheme.Secondary, BackColor = Color.Transparent, Font = new Font("Segoe UI", 22, FontStyle.Bold) };
@@ -156,7 +162,7 @@ public partial class OrderForm : Form
 
         var note = new Label
         {
-            Text = "ⓘ  Orders are recorded as Paid by the current API. Stock is not automatically deducted.",
+            Text = "ⓘ  Orders are recorded as Paid and deduct stock automatically. Orders above the available stock are rejected.",
             AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 9), Margin = new Padding(0, S(10), 0, 0)
         };
         form.Controls.Add(note);
@@ -332,7 +338,11 @@ public partial class OrderForm : Form
     {
         if (productPicker.SelectedItem is Choice item)
         {
-            pricePreview.Text = $"Unit price ₱{item.Price:N2}  ×  {quantityPicker.Value:N0}";
+            var available = stockByProduct.GetValueOrDefault(item.Id);
+            var over = quantityPicker.Value > available;
+            pricePreview.Text = $"Unit price ₱{item.Price:N2}  ×  {quantityPicker.Value:N0}     •     Available: {available:0.##}" +
+                                (over ? "  (exceeds stock)" : "");
+            pricePreview.ForeColor = over ? CrmTheme.Warning : CrmTheme.Muted;
             totalValue.Text = $"₱{(item.Price * quantityPicker.Value):N2}";
         }
         else
@@ -359,6 +369,15 @@ public partial class OrderForm : Form
             productResponse.EnsureSuccessStatusCode();
             using var ordersResponse = await ApiClient.Http.GetAsync(prefix + "reports/sales");
             ordersResponse.EnsureSuccessStatusCode();
+            // Phase 8B: current stock levels for the "Available" display.
+            using var inventoryResponse = await ApiClient.Http.GetAsync(prefix + "inventory");
+            inventoryResponse.EnsureSuccessStatusCode();
+            using (var inventoryDoc = JsonDocument.Parse(await inventoryResponse.Content.ReadAsStringAsync()))
+            {
+                stockByProduct.Clear();
+                foreach (var row in inventoryDoc.RootElement.EnumerateArray())
+                    stockByProduct[Int(row, "productId")] = Decimal(row, "quantityOnHand");
+            }
             using var customerDoc = JsonDocument.Parse(await customerResponse.Content.ReadAsStringAsync());
             using var productDoc = JsonDocument.Parse(await productResponse.Content.ReadAsStringAsync());
             using var orderDoc = JsonDocument.Parse(await ordersResponse.Content.ReadAsStringAsync());
@@ -447,30 +466,93 @@ public partial class OrderForm : Form
         SetMessage("Submitting order…", MessageKind.Info);
         try
         {
-            var order = new { customerId = customer.Id, items = new[] { new { productId = product.Id, quantity = (int)quantityPicker.Value } } };
+            var quantity = (int)quantityPicker.Value;
+            var signature = $"{customer.Id}|{product.Id}|{quantity}";
+            if (pendingRequestId is null || pendingRequestSignature != signature)
+            {
+                pendingRequestId = Guid.NewGuid();
+                pendingRequestSignature = signature;
+            }
+            var order = new
+            {
+                customerId = customer.Id,
+                clientRequestId = pendingRequestId,
+                items = new[] { new { productId = product.Id, quantity } }
+            };
             using var response = await ApiClient.Http.PostAsJsonAsync($"tenant/{ApiClient.CompanyId}/orders", order);
+            var body = await response.Content.ReadAsStringAsync();
+            // The server answered definitively (success or rejection): the next submission is a new order.
+            pendingRequestId = null;
+            pendingRequestSignature = null;
+
+            if (response.StatusCode == System.Net.HttpStatusCode.Conflict)
+            {
+                // Phase 8B: insufficient stock. The form stays open; nothing was saved or deducted.
+                var text = ApiMessage(body) ?? $"Insufficient Stock. Requested: {quantity}.";
+                SetMessage("⚠  " + text, MessageKind.Error);
+                MessageBox.Show(this, text, "Insufficient Stock", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                await RefreshAsync();      // show the current availability
+                SetMessage("⚠  " + text, MessageKind.Error);
+                return;
+            }
             if (!response.IsSuccessStatusCode)
             {
-                var detail = await response.Content.ReadAsStringAsync();
+                var detail = ApiMessage(body) ?? body;
                 SetMessage($"Order failed ({(int)response.StatusCode}). {detail}", MessageKind.Error);
                 MessageBox.Show(this, $"Order failed ({(int)response.StatusCode}).\n{detail}", "Order", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
             }
-            MessageBox.Show(this, "Order created successfully. The sales report will update.", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
+
+            var remaining = RemainingStock(body, product.Id);
+            var duplicate = body.Contains("\"duplicate\":true", StringComparison.OrdinalIgnoreCase);
+            MessageBox.Show(this,
+                duplicate ? "This order was already recorded. No additional stock was deducted."
+                          : "Order created successfully." + (remaining is decimal r ? $"\nRemaining stock: {r:0.##}" : ""),
+                "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
             quantityPicker.Value = 1;
-            await RefreshAsync();
-            SetMessage("✓  Order created successfully.", MessageKind.Success);
+            await RefreshAsync();          // reloads inventory, so the Available figure reflects the sale
+            SetMessage("✓  Order created successfully." + (remaining is decimal r2 ? $" Remaining stock: {r2:0.##}." : ""), MessageKind.Success);
         }
         catch (Exception ex)
         {
+            // Network/timeout: keep pendingRequestId so pressing Create Order again with the same
+            // selection re-sends the same key and cannot create a second order.
             SetMessage("Order could not be submitted. " + ex.Message, MessageKind.Error);
-            MessageBox.Show(this, "Order could not be submitted.\n" + ex.Message, "Order", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show(this, "Order could not be submitted.\n" + ex.Message +
+                "\n\nIf you retry with the same customer, product and quantity, the order will not be duplicated.",
+                "Order", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
         finally
         {
             createButton.Text = buttonText;
             createButton.Enabled = customers.Count > 0 && products.Count > 0;
         }
+    }
+
+    // Phase 8B: structured API errors carry a "message" property.
+    private static string? ApiMessage(string body)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            return doc.RootElement.ValueKind == JsonValueKind.Object &&
+                   doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String
+                ? m.GetString() : null;
+        }
+        catch (JsonException) { return string.IsNullOrWhiteSpace(body) ? null : body.Trim('"'); }
+    }
+
+    private static decimal? RemainingStock(string body, int productId)
+    {
+        try
+        {
+            using var doc = JsonDocument.Parse(body);
+            if (!doc.RootElement.TryGetProperty("items", out var items) || items.ValueKind != JsonValueKind.Array) return null;
+            foreach (var i in items.EnumerateArray())
+                if (Int(i, "productId") == productId) return Decimal(i, "remainingStock");
+        }
+        catch (JsonException) { }
+        return null;
     }
 
     private static int Int(JsonElement e, string name) => e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetInt32() : 0;

@@ -17,6 +17,7 @@ namespace PrintConnect.infrastructure.Data
         public DbSet<OrderItem> OrderItems => Set<OrderItem>();
         public DbSet<Supplier> Suppliers => Set<Supplier>();       // Added
         public DbSet<Inventory> Inventories => Set<Inventory>();   // Added
+        public DbSet<StockMovement> StockMovements => Set<StockMovement>(); // Phase 8B
 
         protected override void OnModelCreating(ModelBuilder builder)
         {
@@ -70,6 +71,8 @@ namespace PrintConnect.infrastructure.Data
             {
                 entity.HasKey(x => x.OrderId);
                 entity.Property(x => x.TotalAmount).HasPrecision(18, 2);
+                // Phase 8B: idempotency key; historical orders keep NULL.
+                entity.HasIndex(x => x.ClientRequestId).IsUnique().HasFilter("[ClientRequestId] IS NOT NULL");
                 entity.HasOne(x => x.Customer)
                       .WithMany()
                       .HasForeignKey(x => x.CustomerId)
@@ -104,10 +107,57 @@ namespace PrintConnect.infrastructure.Data
                 entity.Property(x => x.QuantityOnHand).HasPrecision(18, 2);
                 entity.Property(x => x.ReorderLevel).HasPrecision(18, 2);
 
+                // Phase 8B: one inventory row per product (was a non-unique index) and stock can never go negative.
+                entity.HasIndex(x => x.ProductId).IsUnique();
+                entity.ToTable(t => t.HasCheckConstraint("CK_Inventories_QuantityOnHand_NonNegative", "[QuantityOnHand] >= 0"));
+
                 entity.HasOne(x => x.Product)
                       .WithMany()
                       .HasForeignKey(x => x.ProductId)
                       .OnDelete(DeleteBehavior.Cascade);
+            });
+
+            // Phase 8B: append-only stock ledger. See StockMovement for the branch-compatible design.
+            builder.Entity<StockMovement>(entity =>
+            {
+                entity.HasKey(x => x.StockMovementId);
+                entity.Property(x => x.OccurredAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.Bucket).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.MovementType).HasMaxLength(40).IsRequired();
+                entity.Property(x => x.QuantityChange).HasPrecision(18, 2);
+                entity.Property(x => x.QuantityBefore).HasPrecision(18, 2);
+                entity.Property(x => x.QuantityAfter).HasPrecision(18, 2);
+                entity.Property(x => x.SourceType).HasMaxLength(40);
+                entity.Property(x => x.PerformedByUserId).HasMaxLength(450);
+                entity.Property(x => x.PerformedByName).HasMaxLength(256);
+                entity.Property(x => x.Reason).HasMaxLength(500);
+
+                entity.HasIndex(x => new { x.ProductId, x.OccurredAt });
+                entity.HasIndex(x => x.OrderId);
+                entity.HasIndex(x => x.MovementGroupId);
+                // A given source line can post a given movement type to a given bucket only once
+                // (e.g. one Sale deduction per OrderItem). Database-level protection against double deduction.
+                entity.HasIndex(x => new { x.SourceType, x.SourceId, x.MovementType, x.Bucket })
+                      .IsUnique()
+                      .HasFilter("[SourceId] IS NOT NULL")
+                      .HasDatabaseName("UX_StockMovements_Source");
+
+                entity.HasOne(x => x.Product)
+                      .WithMany()
+                      .HasForeignKey(x => x.ProductId)
+                      .OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne<Order>()
+                      .WithMany()
+                      .HasForeignKey(x => x.OrderId)
+                      .OnDelete(DeleteBehavior.Restrict);
+
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_StockMovements_QuantityChange_NonZero", "[QuantityChange] <> 0");
+                    t.HasCheckConstraint("CK_StockMovements_Balance", "[QuantityAfter] = [QuantityBefore] + [QuantityChange]");
+                    t.HasCheckConstraint("CK_StockMovements_NonNegative", "[QuantityBefore] >= 0 AND [QuantityAfter] >= 0");
+                    t.HasTrigger("TR_StockMovements_AppendOnly");
+                });
             });
         }
     }

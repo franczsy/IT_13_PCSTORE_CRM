@@ -1,0 +1,50 @@
+using PrintConnect.domain.entities;
+
+namespace PrintConnect.domain.Entities
+{
+    // Phase 8B: append-only stock ledger (tenant DB). A database trigger rejects UPDATE/DELETE;
+    // corrections are recorded as new movements.
+    //
+    // Single-entry design: each row changes exactly ONE stock bucket at ONE location by QuantityChange.
+    // A move between buckets or branches (Stage C transfers, Stage D inspections) is two rows sharing a
+    // MovementGroupId. This keeps Stage C/D additive: no column or meaning changes later.
+    //
+    //   Bucket   : "Available" in Stage B (sellable stock = Inventories.QuantityOnHand).
+    //              Stage D adds PendingInspection / Quarantine / AwaitingSupplier.
+    //   BranchId : NULL in Stage B = company-level stock before branch tracking (treated as MAIN).
+    //              Stage C adds the Branches table and an FK; existing NULL rows stay valid.
+    public class StockMovement
+    {
+        public long StockMovementId { get; set; }
+        public DateTime OccurredAt { get; set; } = DateTime.UtcNow;
+        public int ProductId { get; set; }
+        public int? BranchId { get; set; }
+        public string Bucket { get; set; } = StockBuckets.Available;
+        public string MovementType { get; set; } = string.Empty;
+        public decimal QuantityChange { get; set; }   // signed: sale = negative
+        public decimal QuantityBefore { get; set; }   // bucket balance before this movement
+        public decimal QuantityAfter { get; set; }    // = QuantityBefore + QuantityChange (DB CHECK)
+        public Guid MovementGroupId { get; set; } = Guid.NewGuid();
+        public string? SourceType { get; set; }       // e.g. "OrderItem", "InventoryAdjustment", "Migration"
+        public int? SourceId { get; set; }            // e.g. OrderItemId
+        public int? OrderId { get; set; }             // related order, when any
+        public string? PerformedByUserId { get; set; }
+        public string? PerformedByName { get; set; }
+        public string? Reason { get; set; }
+
+        public Product? Product { get; set; }
+    }
+
+    public static class StockBuckets
+    {
+        public const string Available = "Available";
+    }
+
+    public static class StockMovementTypes
+    {
+        public const string OpeningBalance = "OpeningBalance"; // baseline from existing stock at migration
+        public const string Sale = "Sale";                     // completed (Paid) sale
+        public const string Adjustment = "Adjustment";         // manual Set Stock
+        public const string StockCreated = "StockCreated";     // first inventory record for a product
+    }
+}

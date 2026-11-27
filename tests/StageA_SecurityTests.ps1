@@ -15,11 +15,12 @@
 param(
     [Parameter(Mandatory = $true)][string]$BackupDir,
     [string]$Server = "(localdb)\MSSQLLocalDB",
-    [int]$Port = 5299
+    [int]$Port = 5299,
+    [string]$ApiBin = ''
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
-$apiBin = Join-Path $root 'Printcconnect.api\bin\Debug\net10.0'
+$apiBin = if ($ApiBin) { $ApiBin } else { Join-Path $root 'Printcconnect.api\bin\Debug\net10.0' }
 $apiDll = Join-Path $apiBin 'Printcconnect.api.dll'
 $testMaster = 'PCStoreCRM_Master_StageATest'
 $testTenant = 'PCStoreCRM_Tenant1_StageATest'
@@ -50,6 +51,11 @@ SELECT CompanyId, N'$Server', N'$testTenant', N'TestCo2', 1 FROM dbo.Companies W
 $c2 = [int](Invoke-Sql $testMaster "SELECT CompanyId FROM dbo.Companies WHERE CompanyCode='TESTCO2'" | Select-Object -First 1).Trim()
 & sqlcmd -S $Server -E -I -b -d $testMaster -i (Join-Path $root 'DB_SCRIPTS\Phase8A_Master_Up.sql') | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Migration script failed on test master." }
+# Phase 8B+: apply every reviewed tenant script to the TEST tenant copy (idempotent).
+foreach ($s in Get-ChildItem (Join-Path $root 'DB_SCRIPTS') -Filter 'Phase8*_Tenant_Up.sql' | Sort-Object Name) {
+    & sqlcmd -S $Server -E -I -b -d $testTenant -i $s.FullName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Tenant script $($s.Name) failed on test tenant." }
+}
 
 # ---------- 4: provisioning (test accounts) ----------
 $savedConn = $env:ConnectionStrings__MasterCrm
@@ -140,7 +146,7 @@ try {
     # KNOWN PRE-EXISTING (Phase 7) BUG: GET /orders returns 500 (JSON reference cycle Order->OrderItems->Order).
     # Unchanged handler; not called by WinForms. Fixed in Stage B. Here we assert only that authorization is GRANTED.
     $o1 = Send 'GET' 'tenant/1/orders' $a1 $null
-    Assert-True 'H5 Company 1 Admin GET /tenant/1/orders is AUTHORIZED (known pre-existing 500, Stage B)' ($o1.Status -notin 401, 403) "got $($o1.Status)"
+    Assert-True 'H5 Company 1 Admin GET /tenant/1/orders (cycle bug fixed in Stage B)' ($o1.Status -eq 200) "got $($o1.Status)"
     foreach ($p in 'products', 'customers', 'inventory', 'inquiries', 'complaints', 'suppliers', 'reports/overview', 'reports/sales', 'reports/inventory', 'reports/complaints') {
         Expect "H5 Company 1 Admin GET /tenant/1/$p" 200 (Send 'GET' "tenant/1/$p" $a1 $null)
     }
@@ -162,7 +168,7 @@ try {
     Expect 'H10 Staff GET products (availability)' 200 (Send 'GET' 'tenant/1/products' $s1 $null)
     Expect 'H10b Staff GET customers' 200 (Send 'GET' 'tenant/1/customers' $s1 $null)
     $o2 = Send 'GET' 'tenant/1/orders' $s1 $null
-    Assert-True 'H10c Staff GET orders is AUTHORIZED (known pre-existing 500, Stage B)' ($o2.Status -notin 401, 403) "got $($o2.Status)"
+    Assert-True 'H10c Staff GET orders' ($o2.Status -eq 200) "got $($o2.Status)"
     Expect 'H10d Staff GET reports/sales (Sales screen)' 200 (Send 'GET' 'tenant/1/reports/sales' $s1 $null)
     Expect 'H10e Staff GET reports/overview (Admin only)' 403 (Send 'GET' 'tenant/1/reports/overview' $s1 $null)
     Expect 'H10f Staff POST product (Manager+)' 403 (Send 'POST' 'tenant/1/products' $s1 '{"productCode":"STAGEA-X","productName":"x","unitPrice":1}')
