@@ -1,0 +1,199 @@
+@host = http://printconnect-crm.runasp.net
+
+### 1. Register a new User (run once on the live site)
+POST {{host}}/register
+Content-Type: application/json
+
+{
+  "email": "admin@pcstore.local",
+  "password": "REPLACE_WITH_LOCAL_TEST_PASSWORD"
+}
+
+### 2. Login (RUN THIS FIRST. It saves the token for every request below)
+# @name login
+POST {{host}}/login
+Content-Type: application/json
+
+{
+  "email": "admin@pcstore.local",
+  "password": "REPLACE_WITH_LOCAL_TEST_PASSWORD"
+}
+
+### 3. Create a new Company (Tenant)
+# WARNING: "serverName" must be a database server the website can reach.
+# (localdb) only exists on your PC, so a company created with it will fail on the live site.
+POST {{host}}/companies
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "company": {
+    "companyCode": "TENANT_A",
+    "companyName": "PrintConnect Shop A",
+    "isActive": true
+  },
+  "companyDb": {
+    "serverName": "(localdb)\\MSSQLLocalDB",
+    "databaseName": "PrintConnect_TenantA_DB",
+    "credentialKey": "TenantA",
+    "isActive": true
+  }
+}
+
+### 4. Add a Product to Company 1 (Tenant A)
+POST {{host}}/tenant/1/products
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "productCode": "PROD003",
+  "productName": "PrintConnect Pro License",
+  "unitPrice": 900.00,
+  "isActive": true
+}
+
+### 5. Get all Products for Company 1
+GET {{host}}/tenant/1/products
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Accept: application/json
+
+### 6. Submit a Complaint for Company 1
+POST {{host}}/tenant/1/inquiries
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "customerName": "Juan Dela Cruz",
+  "emailAddress": "juan@example.com",
+  "subject": "Printer is broken",
+  "message": "The main printer in Branch 1 is not working.",
+  "type": "Complaint",
+  "status": "Open"
+}
+
+### 7. Get all Complaints for Company 1
+GET {{host}}/tenant/1/inquiries
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Accept: application/json
+
+### 8. Add a Customer for Company 1
+POST {{host}}/tenant/1/customers
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "customerName": "Maria Clara",
+  "emailAddress": "maria@example.com",
+  "phoneNumber": "09123456789",
+  "address": "Manila, Philippines"
+}
+
+### 9. Get all Customers for Company 1
+GET {{host}}/tenant/1/customers
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Accept: application/json
+
+### 10. Create an Order for Customer 1
+POST {{host}}/tenant/1/orders
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "customerId": 1,
+  "items": [
+    { "productId": 1, "quantity": 2 }
+  ]
+}
+
+### 11. Get all Orders
+GET {{host}}/tenant/1/orders
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Accept: application/json
+
+### 12. Add a Device to Master DB
+POST {{host}}/devices
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "companyId": 1,
+  "deviceCode": "DEV001",
+  "deviceName": "Main Cashier PC",
+  "isActive": true
+}
+
+### 13. Add a Supplier to Tenant 1
+POST {{host}}/tenant/1/suppliers
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "supplierCode": "SUP001",
+  "supplierName": "Davao Tech Supply",
+  "contactPerson": "Carlos Reyes",
+  "contactNumber": "09175551234",
+  "isActive": true
+}
+
+### 14. Get all Suppliers for Tenant 1
+GET {{host}}/tenant/1/suppliers
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Accept: application/json
+
+### 15. Add Inventory for Product 1
+POST {{host}}/tenant/1/inventory
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "productId": 1,
+  "quantityOnHand": 50,
+  "reorderLevel": 10
+}
+
+### 16. Submit Feedback for Company 1
+POST {{host}}/tenant/1/inquiries
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "customerName": "Maria Clara",
+  "emailAddress": "maria@example.com",
+  "subject": "Great service",
+  "message": "Fast printing, thank you!",
+  "type": "Feedback",
+  "status": "Open"
+}
+
+### 17. Submit an Inquiry for Company 1
+POST {{host}}/tenant/1/inquiries
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "customerName": "Pedro Santos",
+  "emailAddress": "pedro@example.com",
+  "subject": "Bulk printing price",
+  "message": "How much for 500 copies of a flyer?",
+  "type": "Inquiry",
+  "status": "Open"
+}
+
+### 18. Get only Feedback for Company 1
+GET {{host}}/tenant/1/inquiries?type=Feedback
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Accept: application/json
+
+### 19. Get only Complaints for Company 1
+GET {{host}}/tenant/1/inquiries?type=Complaint
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Accept: application/json
+
+### 20. Mark item 1 as Resolved
+PUT {{host}}/tenant/1/inquiries/1/status
+Authorization: Bearer {{login.response.body.$.accessToken}}
+Content-Type: application/json
+
+{
+  "status": "Resolved"
+}

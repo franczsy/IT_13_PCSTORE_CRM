@@ -1,0 +1,22 @@
+PC STORE CRM - PHASE 1 (SAFE STARTER)
+
+Changes made:
+- Rebranded the WinForms login heading and welcome message to PC Store CRM.
+- Updated order/navigation wording for a computer store.
+- Removed compiled binaries, build caches, and original Git history from this copy.
+- Preserved project paths, assembly names, namespaces, API routes, EF migrations and database configuration to avoid breaking references.
+
+HOW TO START IN VISUAL STUDIO:
+1. Extract the ZIP to a NEW folder (do not overwrite the original).
+2. Open PrintConnectCRM.slnx (old internal filename retained for compatibility).
+3. Check that .NET 10 SDK and Windows Forms tooling are installed.
+4. Build the solution; start the API and WinForms app as appropriate.
+5. Do not run migrations against a shared/classmate database. Set up your own local database first.
+
+NOT IMPLEMENTED YET:
+- Full PC-store product catalog, computer specifications, inventory workflow, role-based access, promotions, subscriptions, reports.
+- Full rename of assemblies/namespaces/solution.
+- Functional validation on Windows (not run here).
+
+NEXT STEP:
+Check Visual Studio build output and share any errors; then we can safely migrate the API/domain to PC Store requirements and build your own UI.
