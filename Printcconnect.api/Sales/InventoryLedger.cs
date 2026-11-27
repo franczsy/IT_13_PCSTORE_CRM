@@ -20,13 +20,19 @@ public abstract record StockSetResult
 // Other branches are never affected by a count at this branch.
 public sealed class InventoryLedger(ILogger<InventoryLedger> log)
 {
+    // expectedQuantity (optional, Phase 8D UI): the branch quantity the user saw. If the branch quantity changed
+    // since (e.g. a concurrent sale or transfer), nothing is saved and Conflict is returned, so the displayed
+    // "difference" is always truthful. Set Stock remains ABSOLUTE: the result equals quantityOnHand.
     public async Task<StockSetResult> SetStockAsync(TenantCrmDbContext db, int? branchId, int productId, decimal quantityOnHand,
-        decimal? reorderLevel, string? reason, bool createOnly, StockActor actor, CancellationToken ct = default)
+        decimal? reorderLevel, string? reason, bool createOnly, StockActor actor, CancellationToken ct = default,
+        decimal? expectedQuantity = null)
     {
         if (quantityOnHand < 0 || reorderLevel < 0)
             return new StockSetResult.Invalid("Stock and reorder level cannot be negative.");
         if (quantityOnHand != decimal.Truncate(quantityOnHand))
             return new StockSetResult.Invalid("Stock must be a whole number of units.");
+        if (reason is { Length: > 500 })
+            return new StockSetResult.Invalid("Adjustment reason may be at most 500 characters.");
 
         var targetBranchId = branchId ?? BranchDefaults.MainBranchId;
         var branch = await db.Branches.AsNoTracking().FirstOrDefaultAsync(b => b.BranchId == targetBranchId, ct);
@@ -58,6 +64,10 @@ public sealed class InventoryLedger(ILogger<InventoryLedger> log)
 
             var created = company is null;
             var before = branchRow.Quantity;
+            if (expectedQuantity is decimal expected && expected != before)
+                return new StockSetResult.Conflict(
+                    $"Stock for this product at {branch.BranchCode} changed from {SaleResult.Qty(expected)} to {SaleResult.Qty(before)} " +
+                    "since you opened the dialog (a sale, transfer or another count). Nothing was saved; review the new figure and try again.");
             var change = quantityOnHand - before;
 
             if (company is null)

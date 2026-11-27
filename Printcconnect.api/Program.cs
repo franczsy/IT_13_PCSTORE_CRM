@@ -709,7 +709,7 @@ tenant.MapPut("/inventory/{productId:int}", async (int companyId, int productId,
     await using var db = await factory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
     var result = await ledger.SetStockAsync(db, branchId, productId, request.QuantityOnHand, request.ReorderLevel,
-        request.Reason, createOnly: false, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
+        request.Reason, createOnly: false, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct, request.ExpectedQuantity);
     return result switch
     {
         StockSetResult.Ok ok => Results.Ok(new { ok.InventoryId, ok.ProductId, ok.BranchId, ok.BranchQuantity, ok.QuantityOnHand, ok.ReorderLevel, ok.Change }),
@@ -824,4 +824,5 @@ public static class BranchInput
 public record CreateOrderItemRequest(int ProductId, int Quantity);
 public record UpdateStatusRequest(string Status);
 // Phase 8C: ReorderLevel optional (company-wide); null keeps the current value.
-public record InventoryUpdate(decimal QuantityOnHand, decimal? ReorderLevel, string? Reason = null);
+// Phase 8D UI: optional ExpectedQuantity = branch quantity shown to the user (stale -> 409, nothing saved).
+public record InventoryUpdate(decimal QuantityOnHand, decimal? ReorderLevel, string? Reason = null, decimal? ExpectedQuantity = null);
