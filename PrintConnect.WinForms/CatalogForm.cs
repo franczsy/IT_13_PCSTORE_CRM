@@ -80,7 +80,7 @@ public class CatalogForm : Form
         });
         header.Controls.Add(new Label
         {
-            Text = inventory ? "Monitor quantity on hand, reorder levels and stock alerts." : "Manage and view your PC store products.",
+            Text = inventory ? "Monitor quantity on hand (company-wide totals across all branches), reorder levels and stock alerts." : "Manage and view your PC store products.",
             AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 10), Location = new Point(S(3), S(46))
         });
 
@@ -440,18 +440,43 @@ public class CatalogForm : Form
             using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
             var products = doc.RootElement.EnumerateArray().Where(x => GetBool(x, "isActive")).Select(x => new ProductChoice(GetInt(x, "productId"), GetString(x, "productCode") + " — " + GetString(x, "productName"))).ToList();
             if (products.Count == 0) { MessageBox.Show("Add a product first."); return; }
+
+            // Phase 8C: stock is counted per branch. Load active branches and each branch's quantities so the
+            // dialog edits the chosen branch's own quantity (the grid above shows company-wide totals).
+            var branchChoices = new List<ProductChoice>();
+            var branchQty = new Dictionary<(int Branch, int Product), decimal>();
+            try
+            {
+                using var bresp = await ApiClient.Http.GetAsync(PathPrefix + "branches");
+                bresp.EnsureSuccessStatusCode();
+                using var bdoc = JsonDocument.Parse(await bresp.Content.ReadAsStringAsync());
+                foreach (var b in bdoc.RootElement.EnumerateArray().Where(b => GetBool(b, "isActive")))
+                {
+                    var bid = GetInt(b, "branchId");
+                    branchChoices.Add(new ProductChoice(bid, GetString(b, "branchCode") + " — " + GetString(b, "branchName")));
+                    using var iresp = await ApiClient.Http.GetAsync(PathPrefix + $"branches/{bid}/inventory");
+                    iresp.EnsureSuccessStatusCode();
+                    using var idoc = JsonDocument.Parse(await iresp.Content.ReadAsStringAsync());
+                    foreach (var r in idoc.RootElement.EnumerateArray()) branchQty[(bid, GetInt(r, "productId"))] = GetDecimal(r, "quantityOnHand");
+                }
+            }
+            catch (Exception ex) { MessageBox.Show("Cannot load branches: " + ex.Message); return; }
+            if (branchChoices.Count == 0) { MessageBox.Show("No active branch. Activate a branch first."); return; }
+
             using var form = new Form { Text = "Update Stock", Size = new Size(440, 290), StartPosition = FormStartPosition.CenterParent };
+            var branchCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, DataSource = branchChoices, DisplayMember = "Label", ValueMember = "Id", Width = 365 };
             var combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, DataSource = products, DisplayMember = "Label", ValueMember = "Id", Width = 365 };
             if (selected.HasValue && selected.Value.ValueKind != JsonValueKind.Undefined) combo.SelectedValue = GetInt(selected.Value, "productId");
-            var qty = new NumericUpDown { Maximum = 100000000, DecimalPlaces = 2, Width = 365 };
+            var qty = new NumericUpDown { Maximum = 100000000, DecimalPlaces = 0, Width = 365 };
             var reorder = new NumericUpDown { Maximum = 100000000, DecimalPlaces = 2, Width = 365 };
             void Populate()
             {
-                if (combo.SelectedValue is not int productId) return;
+                if (combo.SelectedValue is not int productId || branchCombo.SelectedValue is not int branchId) return;
+                qty.Value = branchQty.GetValueOrDefault((branchId, productId));
                 var match = rows.FirstOrDefault(x => GetInt(x, "productId") == productId);
-                qty.Value = match.ValueKind == JsonValueKind.Undefined ? 0 : GetDecimal(match, "quantityOnHand");
                 reorder.Value = match.ValueKind == JsonValueKind.Undefined ? 0 : GetDecimal(match, "reorderLevel");
             }
+            branchCombo.SelectedIndexChanged += (_, _) => Populate();
             // Live preview of the status this stock level will display (same rule as the table above).
             var preview = new Label { AutoSize = true };
             void UpdatePreview()
@@ -465,8 +490,8 @@ public class CatalogForm : Form
             combo.SelectedIndexChanged += (_, _) => Populate(); Populate();
             UpdatePreview();
             string? ValidateStock() => combo.SelectedValue is int ? null : "Choose a product to update.";
-            if (!ShowFields(form, ValidateStock, ("Product", combo), ("Quantity on hand", qty), ("Reorder level", reorder), ("Resulting status", preview))) return;
-            await Send(System.Net.Http.HttpMethod.Put, PathPrefix + $"inventory/{combo.SelectedValue}", new { quantityOnHand = qty.Value, reorderLevel = reorder.Value });
+            if (!ShowFields(form, ValidateStock, ("Branch", branchCombo), ("Product", combo), ("Quantity at this branch", qty), ("Reorder level (company-wide)", reorder), ("Resulting status at this branch", preview))) return;
+            await Send(System.Net.Http.HttpMethod.Put, PathPrefix + $"inventory/{combo.SelectedValue}?branchId={branchCombo.SelectedValue}", new { quantityOnHand = qty.Value, reorderLevel = reorder.Value });
         }
         else
         {

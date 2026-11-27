@@ -1,5 +1,4 @@
 using System.Globalization;
-using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
 using PrintConnect.domain.Entities;
 using PrintConnect.infrastructure.Data;
@@ -10,42 +9,46 @@ namespace Printcconnect.api.Sales;
 public sealed record StockActor(string? UserId, string? Name);
 
 public sealed record SaleLineResult(int ProductId, int Quantity, decimal UnitPrice, decimal RemainingStock);
-public sealed record ShortageLine(int ProductId, string ProductCode, string ProductName, int Requested, decimal Available);
+public sealed record ShortageLine(int ProductId, string ProductCode, string ProductName, int Requested, decimal Available,
+    int? BranchId = null, string? BranchCode = null);
 
 public abstract record SaleResult
 {
-    public sealed record Created(int OrderId, decimal TotalAmount, string Status, IReadOnlyList<SaleLineResult> Lines) : SaleResult;
+    public sealed record Created(int OrderId, decimal TotalAmount, string Status, int BranchId, IReadOnlyList<SaleLineResult> Lines) : SaleResult;
     public sealed record Duplicate(int OrderId, decimal TotalAmount, string Status) : SaleResult;
     public sealed record Invalid(string Code, string Message, object? Details = null) : SaleResult;
     public sealed record InsufficientStock(IReadOnlyList<ShortageLine> Lines) : SaleResult
     {
-        public string Message => Lines.Count == 1
-            ? $"Insufficient Stock. Available: {Qty(Lines[0].Available)}. Requested: {Lines[0].Requested}."
-            : "Insufficient Stock. " + string.Join(" ", Lines.Select(l =>
-                $"{l.ProductCode}: Available: {Qty(l.Available)}. Requested: {l.Requested}."));
+        public string Message => InsufficientMessage(Lines);
     }
 
     public static string Qty(decimal value) => value.ToString("0.##", CultureInfo.InvariantCulture);
+
+    public static string InsufficientMessage(IReadOnlyList<ShortageLine> lines) => lines.Count == 1
+        ? $"Insufficient Stock. Available: {Qty(lines[0].Available)}. Requested: {lines[0].Requested}."
+        : "Insufficient Stock. " + string.Join(" ", lines.Select(l =>
+            $"{l.ProductCode}: Available: {Qty(l.Available)}. Requested: {l.Requested}."));
 }
 
-// Phase 8B: a completed sale (status "Paid", the only status the API creates) deducts stock.
+// Phase 8B/8C: a completed sale (status "Paid", the only status the API creates) deducts stock
+// from the SELLING BRANCH, atomically with the order.
 //
-// Integrity rules, all inside ONE database transaction:
-//  * The order row is inserted first, which claims the ClientRequestId (unique index). A concurrent
-//    duplicate blocks on that key and then returns the original order. No second deduction.
-//  * Each line is deducted with an atomic conditional UPDATE:
-//        UPDATE Inventories SET QuantityOnHand = QuantityOnHand - @q WHERE ProductId = @p AND QuantityOnHand >= @q
-//    The row lock serialises concurrent sales of the same product; 0 rows affected => insufficient
-//    stock => the whole transaction (order included) is rolled back. Concurrent requests cannot oversell.
-//  * Lines are deducted in ProductId order to avoid lock-order deadlocks between multi-line orders.
-//  * One Sale StockMovement per OrderItem; a unique index makes a second deduction for the same line impossible.
-//  * A CHECK constraint keeps Inventories.QuantityOnHand >= 0 as a last line of defence.
-// Historical orders are never touched: deduction happens only when a NEW order is created.
+// Inside ONE database transaction:
+//  * The order row is inserted first, claiming the ClientRequestId (unique index). A concurrent duplicate
+//    blocks on that key and then returns the original order. No second deduction.
+//  * The branch is re-checked as active under a shared lock (cannot be deactivated mid-sale).
+//  * Each line (in ProductId order) is deducted with atomic conditional UPDATEs:
+//        BranchInventories: Quantity -= q WHERE branch/product/'Available' AND Quantity >= q
+//        Inventories      : QuantityOnHand -= q (company-wide total, kept equal to the sum over branches)
+//    0 rows => insufficient stock at that branch => the whole transaction (order included) is rolled back.
+//  * One Sale StockMovement per OrderItem (BranchId set); a unique index prevents a second deduction.
+//  * CHECK constraints keep every balance >= 0 as a last line of defence.
+// Historical orders are never touched.
 public sealed class SalesService(ILogger<SalesService> log)
 {
     public const string CompletedStatus = "Paid";
 
-    public async Task<SaleResult> CreateCompletedSaleAsync(TenantCrmDbContext db, int customerId,
+    public async Task<SaleResult> CreateCompletedSaleAsync(TenantCrmDbContext db, int customerId, int? branchId,
         IReadOnlyList<(int ProductId, int Quantity)> items, Guid? clientRequestId, StockActor actor, CancellationToken ct = default)
     {
         // ---- 1. Validation (read-only) ----
@@ -60,6 +63,12 @@ public sealed class SalesService(ILogger<SalesService> log)
             return new SaleResult.Invalid("DuplicateProduct", "Each product may appear only once per order.", dupes);
         if (clientRequestId == Guid.Empty)
             return new SaleResult.Invalid("InvalidClientRequestId", "clientRequestId must not be an empty GUID.");
+
+        // Phase 8C: selling branch. Omitted => MAIN (backward compatible with Stage B clients).
+        var sellingBranchId = branchId ?? BranchDefaults.MainBranchId;
+        var branch = await db.Branches.AsNoTracking().FirstOrDefaultAsync(b => b.BranchId == sellingBranchId, ct);
+        if (branch is null) return new SaleResult.Invalid("BranchNotFound", $"Branch {sellingBranchId} not found.");
+        if (!branch.IsActive) return new SaleResult.Invalid("BranchInactive", $"Branch {branch.BranchCode} is inactive and cannot sell.");
 
         if (!await db.Customers.AnyAsync(c => c.CustomerId == customerId, ct))
             return new SaleResult.Invalid("CustomerNotFound", $"Customer {customerId} not found.");
@@ -81,36 +90,29 @@ public sealed class SalesService(ILogger<SalesService> log)
             if (existing is not null) return new SaleResult.Duplicate(existing.OrderId, existing.TotalAmount, existing.Status);
         }
 
-        // ---- 3. Pre-check so the user sees every shortage at once (the transactional update is the real guard) ----
-        var stock = await db.Inventories.AsNoTracking().Where(i => ids.Contains(i.ProductId))
-            .ToDictionaryAsync(i => i.ProductId, i => i.QuantityOnHand, ct);
+        // ---- 3. Pre-check at the selling branch (the transactional update is the real guard) ----
+        var stock = await BranchStock.AvailableAsync(db, sellingBranchId, ids, ct);
         var shortages = items.Where(i => i.Quantity > stock.GetValueOrDefault(i.ProductId))
-            .Select(i => Shortage(products[i.ProductId], i.Quantity, stock.GetValueOrDefault(i.ProductId))).ToList();
+            .Select(i => Shortage(products[i.ProductId], i.Quantity, stock.GetValueOrDefault(i.ProductId), branch)).ToList();
         if (shortages.Count > 0) return new SaleResult.InsufficientStock(shortages);
 
-        // ---- 4. Atomic write, retried only on SQL Server deadlock (1205) ----
-        for (var attempt = 1; ; attempt++)
-        {
-            try
-            {
-                return await WriteAsync(db, customerId, items, products, clientRequestId, actor, ct);
-            }
-            catch (Exception ex) when (attempt < 3 && IsDeadlock(ex))
-            {
-                log.LogWarning("Deadlock creating sale (attempt {Attempt}); retrying.", attempt);
-                db.ChangeTracker.Clear();
-            }
-        }
+        // ---- 4. Atomic write, retried only on deadlock ----
+        return await BranchStock.WithDeadlockRetryAsync(db,
+            () => WriteAsync(db, customerId, branch, items, products, clientRequestId, actor, ct), log);
     }
 
-    private async Task<SaleResult> WriteAsync(TenantCrmDbContext db, int customerId,
+    private static async Task<SaleResult> WriteAsync(TenantCrmDbContext db, int customerId, Branch branch,
         IReadOnlyList<(int ProductId, int Quantity)> items, Dictionary<int, PrintConnect.domain.entities.Product> products,
         Guid? clientRequestId, StockActor actor, CancellationToken ct)
     {
         var now = DateTime.UtcNow;
         await using var tx = await db.Database.BeginTransactionAsync(ct);
 
-        var order = new Order { CustomerId = customerId, OrderDate = now, Status = CompletedStatus, ClientRequestId = clientRequestId };
+        var order = new Order
+        {
+            CustomerId = customerId, OrderDate = now, Status = CompletedStatus,
+            ClientRequestId = clientRequestId, BranchId = branch.BranchId
+        };
         foreach (var (productId, quantity) in items)
             order.OrderItems.Add(new OrderItem { ProductId = productId, Quantity = quantity, UnitPrice = products[productId].UnitPrice });
         order.TotalAmount = order.OrderItems.Sum(i => i.UnitPrice * i.Quantity);
@@ -120,7 +122,7 @@ public sealed class SalesService(ILogger<SalesService> log)
         {
             await db.SaveChangesAsync(ct); // claims ClientRequestId; assigns OrderId / OrderItemIds
         }
-        catch (DbUpdateException ex) when (clientRequestId is not null && IsUniqueViolation(ex))
+        catch (DbUpdateException ex) when (clientRequestId is not null && BranchStock.IsUniqueViolation(ex))
         {
             await tx.RollbackAsync(ct);
             db.ChangeTracker.Clear();
@@ -128,36 +130,42 @@ public sealed class SalesService(ILogger<SalesService> log)
             return new SaleResult.Duplicate(existing.OrderId, existing.TotalAmount, existing.Status);
         }
 
+        if (!await BranchStock.IsActiveLockedAsync(db, branch.BranchId, ct))
+        {
+            await tx.RollbackAsync(ct);
+            db.ChangeTracker.Clear();
+            return new SaleResult.Invalid("BranchInactive", $"Branch {branch.BranchCode} was deactivated; the sale was not recorded.");
+        }
+
         var groupId = Guid.NewGuid();
         var lines = new List<SaleLineResult>();
         foreach (var line in order.OrderItems.OrderBy(i => i.ProductId))
         {
             var qty = (decimal)line.Quantity;
-            var affected = await db.Inventories
+            if (!await BranchStock.TryDecrementAsync(db, branch.BranchId, line.ProductId, StockBuckets.Available, qty, now, ct))
+            {
+                // Lost a race (or no stock row at this branch): undo everything, including the order.
+                await tx.RollbackAsync(ct);
+                db.ChangeTracker.Clear();
+                var available = await BranchStock.BalanceAsync(db, branch.BranchId, line.ProductId, StockBuckets.Available, ct);
+                return new SaleResult.InsufficientStock([Shortage(products[line.ProductId], line.Quantity, available, branch)]);
+            }
+
+            // Company-wide total. It always covers the branch quantity; 0 rows would mean the totals are out of sync.
+            var totalRows = await db.Inventories
                 .Where(i => i.ProductId == line.ProductId && i.QuantityOnHand >= qty)
                 .ExecuteUpdateAsync(s => s
                     .SetProperty(i => i.QuantityOnHand, i => i.QuantityOnHand - qty)
                     .SetProperty(i => i.LastUpdatedAt, now), ct);
+            if (totalRows != 1)
+                throw new InvalidOperationException($"Company stock total for product {line.ProductId} is out of sync with branch stock.");
 
-            if (affected == 0)
-            {
-                // Lost a race (or no inventory row): undo everything, including the order.
-                await tx.RollbackAsync(ct);
-                db.ChangeTracker.Clear();
-                var available = await db.Inventories.AsNoTracking().Where(i => i.ProductId == line.ProductId)
-                    .Select(i => (decimal?)i.QuantityOnHand).FirstOrDefaultAsync(ct) ?? 0m;
-                return new SaleResult.InsufficientStock([Shortage(products[line.ProductId], line.Quantity, available)]);
-            }
-
-            // We hold the row's exclusive lock until commit, so this is exactly our post-deduction balance.
-            var after = await db.Inventories.Where(i => i.ProductId == line.ProductId)
-                .Select(i => i.QuantityOnHand).SingleAsync(ct);
-
+            var after = await BranchStock.BalanceAsync(db, branch.BranchId, line.ProductId, StockBuckets.Available, ct);
             db.StockMovements.Add(new StockMovement
             {
                 OccurredAt = now,
                 ProductId = line.ProductId,
-                BranchId = null,
+                BranchId = branch.BranchId,
                 Bucket = StockBuckets.Available,
                 MovementType = StockMovementTypes.Sale,
                 QuantityChange = -qty,
@@ -175,15 +183,9 @@ public sealed class SalesService(ILogger<SalesService> log)
 
         await db.SaveChangesAsync(ct);
         await tx.CommitAsync(ct);
-        return new SaleResult.Created(order.OrderId, order.TotalAmount, order.Status, lines);
+        return new SaleResult.Created(order.OrderId, order.TotalAmount, order.Status, branch.BranchId, lines);
     }
 
-    private static ShortageLine Shortage(PrintConnect.domain.entities.Product p, int requested, decimal available) =>
-        new(p.ProductId, p.ProductCode, p.ProductName, requested, available);
-
-    private static bool IsUniqueViolation(DbUpdateException ex) =>
-        ex.InnerException is SqlException sql && (sql.Number == 2601 || sql.Number == 2627);
-
-    private static bool IsDeadlock(Exception ex) =>
-        (ex as SqlException ?? ex.InnerException as SqlException)?.Number == 1205;
+    private static ShortageLine Shortage(PrintConnect.domain.entities.Product p, int requested, decimal available, Branch branch) =>
+        new(p.ProductId, p.ProductCode, p.ProductName, requested, available, branch.BranchId, branch.BranchCode);
 }

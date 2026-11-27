@@ -13,6 +13,9 @@ namespace PrintConnect.WinForms;
 // Sales & Orders: redesigned WinForms view; all displayed data comes from the live tenant API.
 public partial class OrderForm : Form
 {
+    // Phase 8C: selling branch. Stock shown and deducted is the selected branch's stock.
+    private readonly ComboBox branchPicker = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, Height = 36 };
+    private readonly Dictionary<int, string> branchCodes = new();
     private readonly ComboBox customerPicker = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, Height = 36 };
     private readonly ComboBox productPicker = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Top, Height = 36 };
     private readonly NumericUpDown quantityPicker = new() { Minimum = 1, Maximum = 10000, Value = 1, Dock = DockStyle.Top, Height = 36 };
@@ -89,13 +92,14 @@ public partial class OrderForm : Form
         Font = new Font("Segoe UI", 10);
 
         CrmTheme.Grid(salesGrid);
+        CrmTheme.InputStyle(branchPicker);
         CrmTheme.InputStyle(customerPicker);
         CrmTheme.InputStyle(productPicker);
         CrmTheme.InputStyle(quantityPicker);
         quantityPicker.BackColor = CrmTheme.Input;
         quantityPicker.ForeColor = CrmTheme.Text;
         quantityPicker.BorderStyle = BorderStyle.FixedSingle;
-        foreach (var picker in new[] { customerPicker, productPicker })
+        foreach (var picker in new[] { branchPicker, customerPicker, productPicker })
         {
             picker.MaxDropDownItems = 14;
             picker.Margin = Padding.Empty;
@@ -141,6 +145,8 @@ public partial class OrderForm : Form
         form.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         form.Controls.Add(new Label { Text = "New Sales Order", AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 15, FontStyle.Bold), Margin = Padding.Empty });
         form.Controls.Add(new Label { Text = "Choose a customer and a product, then set the quantity.", AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 9.5f), Margin = new Padding(0, S(2), 0, S(4)) });
+        form.Controls.Add(Caption("BRANCH (STOCK IS DEDUCTED HERE)"));
+        form.Controls.Add(branchPicker);
         form.Controls.Add(Caption("CUSTOMER"));
         form.Controls.Add(customerPicker);
         form.Controls.Add(Caption("PC COMPONENT / PRODUCT"));
@@ -162,7 +168,7 @@ public partial class OrderForm : Form
 
         var note = new Label
         {
-            Text = "ⓘ  Orders are recorded as Paid and deduct stock automatically. Orders above the available stock are rejected.",
+            Text = "ⓘ  Orders are recorded as Paid and deduct stock from the selected branch. Orders above that branch's available stock are rejected.",
             AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 9), Margin = new Padding(0, S(10), 0, 0)
         };
         form.Controls.Add(note);
@@ -230,6 +236,7 @@ public partial class OrderForm : Form
         outer.Controls.Add(header);
         Controls.Add(outer);
         productPicker.SelectedIndexChanged += (_, _) => UpdatePrice();
+        branchPicker.SelectedIndexChanged += async (_, _) => { if (!loadingBranches) await LoadBranchStockAsync(); };
         quantityPicker.ValueChanged += (_, _) => UpdatePrice();
         createButton.Click += async (_, _) => await CreateOrderAsync();
         refreshButton.Click += async (_, _) => await RefreshAsync();
@@ -293,6 +300,7 @@ public partial class OrderForm : Form
         Col("Order ID", 9, 76, DataGridViewContentAlignment.MiddleCenter);
         Col("Customer ID", 10, 92, DataGridViewContentAlignment.MiddleCenter);
         Col("Customer", 24, 150);
+        Col("Branch", 10, 80, DataGridViewContentAlignment.MiddleCenter);
         Col("Date", 20, 150);
         Col("Status", 15, 120);
         Col("Amount (PHP)", 16, 120, DataGridViewContentAlignment.MiddleRight);
@@ -340,7 +348,8 @@ public partial class OrderForm : Form
         {
             var available = stockByProduct.GetValueOrDefault(item.Id);
             var over = quantityPicker.Value > available;
-            pricePreview.Text = $"Unit price ₱{item.Price:N2}  ×  {quantityPicker.Value:N0}     •     Available: {available:0.##}" +
+            var at = branchPicker.SelectedItem is Choice b ? branchCodes.GetValueOrDefault(b.Id, "branch") : "branch";
+            pricePreview.Text = $"Unit price ₱{item.Price:N2}  ×  {quantityPicker.Value:N0}     •     Available at {at}: {available:0.##}" +
                                 (over ? "  (exceeds stock)" : "");
             pricePreview.ForeColor = over ? CrmTheme.Warning : CrmTheme.Muted;
             totalValue.Text = $"₱{(item.Price * quantityPicker.Value):N2}";
@@ -369,15 +378,28 @@ public partial class OrderForm : Form
             productResponse.EnsureSuccessStatusCode();
             using var ordersResponse = await ApiClient.Http.GetAsync(prefix + "reports/sales");
             ordersResponse.EnsureSuccessStatusCode();
-            // Phase 8B: current stock levels for the "Available" display.
-            using var inventoryResponse = await ApiClient.Http.GetAsync(prefix + "inventory");
-            inventoryResponse.EnsureSuccessStatusCode();
-            using (var inventoryDoc = JsonDocument.Parse(await inventoryResponse.Content.ReadAsStringAsync()))
+            // Phase 8C: active branches for the selling-branch picker (keeps the current choice; defaults to MAIN).
+            using var branchResponse = await ApiClient.Http.GetAsync(prefix + "branches");
+            branchResponse.EnsureSuccessStatusCode();
+            using (var branchDoc = JsonDocument.Parse(await branchResponse.Content.ReadAsStringAsync()))
             {
-                stockByProduct.Clear();
-                foreach (var row in inventoryDoc.RootElement.EnumerateArray())
-                    stockByProduct[Int(row, "productId")] = Decimal(row, "quantityOnHand");
+                var oldBranch = (branchPicker.SelectedItem as Choice)?.Id;
+                var active = new List<Choice>();
+                branchCodes.Clear();
+                foreach (var b in branchDoc.RootElement.EnumerateArray())
+                {
+                    branchCodes[Int(b, "branchId")] = Str(b, "branchCode");
+                    if (b.TryGetProperty("isActive", out var act) && act.GetBoolean())
+                        active.Add(new Choice(Int(b, "branchId"), $"{Str(b, "branchCode")}  •  {Str(b, "branchName")}"));
+                }
+                loadingBranches = true;
+                branchPicker.DataSource = null;
+                branchPicker.DataSource = active.ToArray();
+                branchPicker.SelectedItem = active.FirstOrDefault(x => x.Id == oldBranch) ?? active.FirstOrDefault(x => x.Id == 1) ?? active.FirstOrDefault();
+                loadingBranches = false;
             }
+            // Phase 8B/8C: current stock at the selected branch for the "Available" display.
+            await LoadBranchStockAsync();
             using var customerDoc = JsonDocument.Parse(await customerResponse.Content.ReadAsStringAsync());
             using var productDoc = JsonDocument.Parse(await productResponse.Content.ReadAsStringAsync());
             using var orderDoc = JsonDocument.Parse(await ordersResponse.Content.ReadAsStringAsync());
@@ -408,6 +430,7 @@ public partial class OrderForm : Form
             table.Columns.Add("Order ID");
             table.Columns.Add("Customer ID");
             table.Columns.Add("Customer");   // name looked up from the customers API (blank if unknown)
+            table.Columns.Add("Branch");     // Phase 8C: selling branch ("—" for orders before branches existed)
             table.Columns.Add("Date");
             table.Columns.Add("Status");
             table.Columns.Add("Amount (PHP)");
@@ -421,6 +444,7 @@ public partial class OrderForm : Form
                 { paid++; paidSales += Decimal(o, "totalAmount"); }
                 else if (orderStatus.Equals("Pending", StringComparison.OrdinalIgnoreCase)) pending++;
                 table.Rows.Add(Int(o, "orderId"), Int(o, "customerId"), customerNames.GetValueOrDefault(Int(o, "customerId"), ""),
+                    branchCodes.GetValueOrDefault(Int(o, "branchId"), "—"),
                     Str(o, "orderDate"), orderStatus, Decimal(o, "totalAmount").ToString("N2"));
             }
             allOrders = table;   // full list; the grid shows the filtered view of it
@@ -454,6 +478,12 @@ public partial class OrderForm : Form
 
     private async Task CreateOrderAsync()
     {
+        if (branchPicker.SelectedItem is not Choice branch)
+        {
+            SetMessage("⚠  Choose the selling branch first.", MessageKind.Warning);
+            branchPicker.Focus();
+            return;
+        }
         if (customerPicker.SelectedItem is not Choice customer || productPicker.SelectedItem is not Choice product)
         {
             SetMessage("⚠  Choose a customer and a product first.", MessageKind.Warning);
@@ -467,7 +497,7 @@ public partial class OrderForm : Form
         try
         {
             var quantity = (int)quantityPicker.Value;
-            var signature = $"{customer.Id}|{product.Id}|{quantity}";
+            var signature = $"{branch.Id}|{customer.Id}|{product.Id}|{quantity}";
             if (pendingRequestId is null || pendingRequestSignature != signature)
             {
                 pendingRequestId = Guid.NewGuid();
@@ -476,6 +506,7 @@ public partial class OrderForm : Form
             var order = new
             {
                 customerId = customer.Id,
+                branchId = branch.Id,
                 clientRequestId = pendingRequestId,
                 items = new[] { new { productId = product.Id, quantity } }
             };
@@ -527,6 +558,30 @@ public partial class OrderForm : Form
             createButton.Text = buttonText;
             createButton.Enabled = customers.Count > 0 && products.Count > 0;
         }
+    }
+
+    private bool loadingBranches;
+
+    // Phase 8C: stock of the selected branch (used for the "Available" hint; the API is the authority).
+    private async Task LoadBranchStockAsync()
+    {
+        stockByProduct.Clear();
+        if (branchPicker.SelectedItem is Choice branch)
+        {
+            try
+            {
+                using var response = await ApiClient.Http.GetAsync($"tenant/{ApiClient.CompanyId}/branches/{branch.Id}/inventory");
+                response.EnsureSuccessStatusCode();
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                foreach (var row in doc.RootElement.EnumerateArray())
+                    stockByProduct[Int(row, "productId")] = Decimal(row, "quantityOnHand");
+            }
+            catch (Exception ex)
+            {
+                SetMessage("Could not load branch stock. " + ex.Message, MessageKind.Warning);
+            }
+        }
+        UpdatePrice();
     }
 
     // Phase 8B: structured API errors carry a "message" property.

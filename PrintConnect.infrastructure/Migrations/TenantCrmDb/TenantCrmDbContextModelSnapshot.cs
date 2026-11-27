@@ -22,6 +22,98 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
 
             SqlServerModelBuilderExtensions.UseIdentityColumns(modelBuilder);
 
+            modelBuilder.Entity("PrintConnect.domain.Entities.Branch", b =>
+                {
+                    b.Property<int>("BranchId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("BranchId"));
+
+                    b.Property<string>("Address")
+                        .HasMaxLength(300)
+                        .HasColumnType("nvarchar(300)");
+
+                    b.Property<string>("BranchCode")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)");
+
+                    b.Property<string>("BranchName")
+                        .IsRequired()
+                        .HasMaxLength(150)
+                        .HasColumnType("nvarchar(150)");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("SYSUTCDATETIME()");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(true);
+
+                    b.Property<DateTime?>("UpdatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("UpdatedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("UpdatedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.HasKey("BranchId");
+
+                    b.HasIndex("BranchCode")
+                        .IsUnique();
+
+                    b.ToTable("Branches");
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.BranchInventory", b =>
+                {
+                    b.Property<int>("BranchInventoryId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("BranchInventoryId"));
+
+                    b.Property<int>("BranchId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Bucket")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<int>("ProductId")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("Quantity")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<DateTime>("UpdatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("SYSUTCDATETIME()");
+
+                    b.HasKey("BranchInventoryId");
+
+                    b.HasIndex("ProductId", "Bucket");
+
+                    b.HasIndex("BranchId", "ProductId", "Bucket")
+                        .IsUnique();
+
+                    b.ToTable("BranchInventories", t =>
+                        {
+                            t.HasCheckConstraint("CK_BranchInventories_Quantity_NonNegative", "[Quantity] >= 0");
+                        });
+                });
+
             modelBuilder.Entity("PrintConnect.domain.Entities.Complaint", b =>
                 {
                     b.Property<int>("ComplaintId")
@@ -188,6 +280,9 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
 
                     SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("OrderId"));
 
+                    b.Property<int?>("BranchId")
+                        .HasColumnType("int");
+
                     b.Property<Guid?>("ClientRequestId")
                         .HasColumnType("uniqueidentifier");
 
@@ -206,6 +301,8 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
                         .HasColumnType("decimal(18,2)");
 
                     b.HasKey("OrderId");
+
+                    b.HasIndex("BranchId");
 
                     b.HasIndex("ClientRequestId")
                         .IsUnique()
@@ -314,6 +411,8 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
 
                     b.HasKey("StockMovementId");
 
+                    b.HasIndex("BranchId");
+
                     b.HasIndex("MovementGroupId");
 
                     b.HasIndex("OrderId");
@@ -337,6 +436,103 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
                         });
 
                     b.HasAnnotation("SqlServer:UseSqlOutputClause", false);
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.StockTransfer", b =>
+                {
+                    b.Property<int>("StockTransferId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("StockTransferId"));
+
+                    b.Property<Guid?>("ClientRequestId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("CompletedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("SYSUTCDATETIME()");
+
+                    b.Property<string>("CreatedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("CreatedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<int>("FromBranchId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Notes")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)");
+
+                    b.Property<int>("ToBranchId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("TransferNumber")
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)")
+                        .HasComputedColumnSql("CONCAT('TRF-', RIGHT(CONCAT('000000', [StockTransferId]), 6))", true);
+
+                    b.HasKey("StockTransferId");
+
+                    b.HasIndex("ClientRequestId")
+                        .IsUnique()
+                        .HasFilter("[ClientRequestId] IS NOT NULL");
+
+                    b.HasIndex("CreatedAt");
+
+                    b.HasIndex("FromBranchId");
+
+                    b.HasIndex("ToBranchId");
+
+                    b.ToTable("StockTransfers", t =>
+                        {
+                            t.HasCheckConstraint("CK_StockTransfers_DifferentBranches", "[FromBranchId] <> [ToBranchId]");
+                        });
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.StockTransferItem", b =>
+                {
+                    b.Property<int>("StockTransferItemId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("StockTransferItemId"));
+
+                    b.Property<int>("ProductId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Quantity")
+                        .HasColumnType("int");
+
+                    b.Property<int>("StockTransferId")
+                        .HasColumnType("int");
+
+                    b.HasKey("StockTransferItemId");
+
+                    b.HasIndex("ProductId");
+
+                    b.HasIndex("StockTransferId", "ProductId")
+                        .IsUnique();
+
+                    b.ToTable("StockTransferItems", t =>
+                        {
+                            t.HasCheckConstraint("CK_StockTransferItems_Quantity_Positive", "[Quantity] > 0");
+                        });
                 });
 
             modelBuilder.Entity("PrintConnect.domain.Entities.Supplier", b =>
@@ -418,6 +614,25 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
                     b.ToTable("Products");
                 });
 
+            modelBuilder.Entity("PrintConnect.domain.Entities.BranchInventory", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.Branch", "Branch")
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.entities.Product", "Product")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Branch");
+
+                    b.Navigation("Product");
+                });
+
             modelBuilder.Entity("PrintConnect.domain.Entities.Inventory", b =>
                 {
                     b.HasOne("PrintConnect.domain.entities.Product", "Product")
@@ -431,6 +646,11 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
 
             modelBuilder.Entity("PrintConnect.domain.Entities.Order", b =>
                 {
+                    b.HasOne("PrintConnect.domain.Entities.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("PrintConnect.domain.Entities.Customer", "Customer")
                         .WithMany()
                         .HasForeignKey("CustomerId")
@@ -461,6 +681,11 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
 
             modelBuilder.Entity("PrintConnect.domain.Entities.StockMovement", b =>
                 {
+                    b.HasOne("PrintConnect.domain.Entities.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.HasOne("PrintConnect.domain.Entities.Order", null)
                         .WithMany()
                         .HasForeignKey("OrderId")
@@ -475,9 +700,52 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
                     b.Navigation("Product");
                 });
 
+            modelBuilder.Entity("PrintConnect.domain.Entities.StockTransfer", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.Branch", "FromBranch")
+                        .WithMany()
+                        .HasForeignKey("FromBranchId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.Entities.Branch", "ToBranch")
+                        .WithMany()
+                        .HasForeignKey("ToBranchId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("FromBranch");
+
+                    b.Navigation("ToBranch");
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.StockTransferItem", b =>
+                {
+                    b.HasOne("PrintConnect.domain.entities.Product", "Product")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.Entities.StockTransfer", "StockTransfer")
+                        .WithMany("Items")
+                        .HasForeignKey("StockTransferId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Product");
+
+                    b.Navigation("StockTransfer");
+                });
+
             modelBuilder.Entity("PrintConnect.domain.Entities.Order", b =>
                 {
                     b.Navigation("OrderItems");
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.StockTransfer", b =>
+                {
+                    b.Navigation("Items");
                 });
 #pragma warning restore 612, 618
         }

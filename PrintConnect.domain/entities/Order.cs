@@ -17,6 +17,9 @@ namespace PrintConnect.domain.Entities
         // the original order instead of creating (and deducting) again. NULL for all historical orders.
         public Guid? ClientRequestId { get; set; }
 
+        // Phase 8C: selling branch for new orders. NULL for historical orders (before branches existed).
+        public int? BranchId { get; set; }
+
         // Navigation property
         public Customer? Customer { get; set; }
         public List<OrderItem> OrderItems { get; set; } = new();

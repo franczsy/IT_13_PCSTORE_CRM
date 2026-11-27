@@ -18,6 +18,10 @@ namespace PrintConnect.infrastructure.Data
         public DbSet<Supplier> Suppliers => Set<Supplier>();       // Added
         public DbSet<Inventory> Inventories => Set<Inventory>();   // Added
         public DbSet<StockMovement> StockMovements => Set<StockMovement>(); // Phase 8B
+        public DbSet<Branch> Branches => Set<Branch>();                                 // Phase 8C
+        public DbSet<BranchInventory> BranchInventories => Set<BranchInventory>();     // Phase 8C
+        public DbSet<StockTransfer> StockTransfers => Set<StockTransfer>();           // Phase 8C
+        public DbSet<StockTransferItem> StockTransferItems => Set<StockTransferItem>(); // Phase 8C
 
         protected override void OnModelCreating(ModelBuilder builder)
         {
@@ -73,6 +77,8 @@ namespace PrintConnect.infrastructure.Data
                 entity.Property(x => x.TotalAmount).HasPrecision(18, 2);
                 // Phase 8B: idempotency key; historical orders keep NULL.
                 entity.HasIndex(x => x.ClientRequestId).IsUnique().HasFilter("[ClientRequestId] IS NOT NULL");
+                // Phase 8C: selling branch (NULL for historical orders).
+                entity.HasOne<Branch>().WithMany().HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Restrict);
                 entity.HasOne(x => x.Customer)
                       .WithMany()
                       .HasForeignKey(x => x.CustomerId)
@@ -150,6 +156,11 @@ namespace PrintConnect.infrastructure.Data
                       .WithMany()
                       .HasForeignKey(x => x.OrderId)
                       .OnDelete(DeleteBehavior.Restrict);
+                // Phase 8C: FK for the (already existing, nullable) BranchId. NULL rows = MAIN (pre-branch history).
+                entity.HasOne<Branch>()
+                      .WithMany()
+                      .HasForeignKey(x => x.BranchId)
+                      .OnDelete(DeleteBehavior.Restrict);
 
                 entity.ToTable(t =>
                 {
@@ -158,6 +169,59 @@ namespace PrintConnect.infrastructure.Data
                     t.HasCheckConstraint("CK_StockMovements_NonNegative", "[QuantityBefore] >= 0 AND [QuantityAfter] >= 0");
                     t.HasTrigger("TR_StockMovements_AppendOnly");
                 });
+            });
+
+            // ---------- Phase 8C: branches, branch stock, transfers ----------
+            builder.Entity<Branch>(entity =>
+            {
+                entity.HasKey(x => x.BranchId);
+                entity.Property(x => x.BranchCode).HasMaxLength(20).IsRequired();
+                entity.Property(x => x.BranchName).HasMaxLength(150).IsRequired();
+                entity.Property(x => x.Address).HasMaxLength(300);
+                entity.Property(x => x.IsActive).HasDefaultValue(true);
+                entity.Property(x => x.CreatedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.UpdatedByUserId).HasMaxLength(450);
+                entity.Property(x => x.UpdatedByName).HasMaxLength(256);
+                entity.HasIndex(x => x.BranchCode).IsUnique();
+            });
+
+            builder.Entity<BranchInventory>(entity =>
+            {
+                entity.HasKey(x => x.BranchInventoryId);
+                entity.Property(x => x.Bucket).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.Quantity).HasPrecision(18, 2);
+                entity.Property(x => x.UpdatedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.HasIndex(x => new { x.BranchId, x.ProductId, x.Bucket }).IsUnique();
+                entity.HasIndex(x => new { x.ProductId, x.Bucket });
+                entity.HasOne(x => x.Branch).WithMany().HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasCheckConstraint("CK_BranchInventories_Quantity_NonNegative", "[Quantity] >= 0"));
+            });
+
+            builder.Entity<StockTransfer>(entity =>
+            {
+                entity.HasKey(x => x.StockTransferId);
+                entity.Property(x => x.TransferNumber).HasMaxLength(20)
+                      .HasComputedColumnSql("CONCAT('TRF-', RIGHT(CONCAT('000000', [StockTransferId]), 6))", stored: true);
+                entity.Property(x => x.Status).HasMaxLength(20).IsRequired();
+                entity.Property(x => x.Notes).HasMaxLength(500);
+                entity.Property(x => x.CreatedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.CreatedByUserId).HasMaxLength(450);
+                entity.Property(x => x.CreatedByName).HasMaxLength(256);
+                entity.HasIndex(x => x.ClientRequestId).IsUnique().HasFilter("[ClientRequestId] IS NOT NULL");
+                entity.HasIndex(x => x.CreatedAt);
+                entity.HasOne(x => x.FromBranch).WithMany().HasForeignKey(x => x.FromBranchId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne(x => x.ToBranch).WithMany().HasForeignKey(x => x.ToBranchId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasCheckConstraint("CK_StockTransfers_DifferentBranches", "[FromBranchId] <> [ToBranchId]"));
+            });
+
+            builder.Entity<StockTransferItem>(entity =>
+            {
+                entity.HasKey(x => x.StockTransferItemId);
+                entity.HasIndex(x => new { x.StockTransferId, x.ProductId }).IsUnique();
+                entity.HasOne(x => x.StockTransfer).WithMany(x => x.Items).HasForeignKey(x => x.StockTransferId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasCheckConstraint("CK_StockTransferItems_Quantity_Positive", "[Quantity] > 0"));
             });
         }
     }

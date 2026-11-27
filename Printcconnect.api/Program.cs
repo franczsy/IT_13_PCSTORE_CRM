@@ -31,6 +31,7 @@ builder.Services.AddOpenApi();
 builder.Services.AddScoped<ITenantCrmDbContextFactory, TenantCrmDbContextFactory>();
 builder.Services.AddScoped<SalesService>();       // Phase 8B
 builder.Services.AddScoped<InventoryLedger>();    // Phase 8B
+builder.Services.AddScoped<TransferService>();    // Phase 8C
 
 var app = builder.Build();
 
@@ -293,14 +294,14 @@ tenant.MapPost("/orders", async (
     var me = await resolver.ResolveAsync(user);
     var items = (request.Items ?? []).Select(i => (i.ProductId, i.Quantity)).ToList();
 
-    var result = await sales.CreateCompletedSaleAsync(tenantDb, request.CustomerId, items,
+    var result = await sales.CreateCompletedSaleAsync(tenantDb, request.CustomerId, request.BranchId, items,
         request.ClientRequestId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
 
     return result switch
     {
         SaleResult.Created c => Results.Ok(new
         {
-            Message = "Order created successfully!", c.OrderId, c.TotalAmount, c.Status, Duplicate = false,
+            Message = "Order created successfully!", c.OrderId, c.TotalAmount, c.Status, c.BranchId, Duplicate = false,
             Items = c.Lines.Select(l => new { l.ProductId, l.Quantity, l.UnitPrice, l.RemainingStock })
         }),
         SaleResult.Duplicate d => Results.Ok(new
@@ -311,7 +312,7 @@ tenant.MapPost("/orders", async (
         SaleResult.InsufficientStock s => Results.Json(new
         {
             Error = "InsufficientStock", s.Message,
-            Items = s.Lines.Select(l => new { l.ProductId, l.ProductCode, l.ProductName, l.Requested, l.Available })
+            Items = s.Lines.Select(l => new { l.ProductId, l.ProductCode, l.ProductName, l.Requested, l.Available, l.BranchId, l.BranchCode })
         }, statusCode: StatusCodes.Status409Conflict),
         SaleResult.Invalid v => Results.Json(new { Error = v.Code, v.Message, v.Details }, statusCode: StatusCodes.Status400BadRequest),
         _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
@@ -327,7 +328,7 @@ tenant.MapGet("/orders", async (
         .OrderByDescending(o => o.OrderDate)
         .Select(o => new
         {
-            o.OrderId, o.CustomerId, o.OrderDate, o.Status, o.TotalAmount,
+            o.OrderId, o.CustomerId, o.OrderDate, o.Status, o.TotalAmount, o.BranchId,
             Customer = o.Customer == null ? null : new { o.Customer.CustomerId, o.Customer.CustomerName },
             OrderItems = o.OrderItems.Select(oi => new
             {
@@ -339,14 +340,176 @@ tenant.MapGet("/orders", async (
     return Results.Ok(orders);
 });
 
-// Phase 8B: stock movement history (audit). Manager/Admin.
+// ---------- Phase 8C: branches (read: any tenant role; manage: Admin) ----------
+tenant.MapGet("/branches", async (int companyId, ITenantCrmDbContextFactory factory) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var stock = await db.BranchInventories.AsNoTracking().Where(b => b.Bucket == StockBuckets.Available)
+        .GroupBy(b => b.BranchId)
+        .Select(g => new { BranchId = g.Key, Units = g.Sum(x => x.Quantity), Products = g.Count(x => x.Quantity > 0) })
+        .ToDictionaryAsync(x => x.BranchId);
+    var branches = await db.Branches.AsNoTracking().OrderBy(b => b.BranchId).ToListAsync();
+    return Results.Ok(branches.Select(b => new
+    {
+        b.BranchId, b.BranchCode, b.BranchName, b.Address, b.IsActive,
+        IsMain = b.BranchId == BranchDefaults.MainBranchId,
+        AvailableUnits = stock.TryGetValue(b.BranchId, out var s) ? s.Units : 0m,
+        ProductsInStock = stock.TryGetValue(b.BranchId, out var s2) ? s2.Products : 0,
+        b.CreatedAt, b.UpdatedAt, b.UpdatedByName
+    }));
+});
+
+tenant.MapPost("/branches", async (int companyId, BranchRequest request, ITenantCrmDbContextFactory factory,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
+{
+    var (code, name, address, error) = BranchInput.Normalize(request);
+    if (error is not null) return Results.Json(new { Error = "InvalidBranch", Message = error }, statusCode: 400);
+    await using var db = await factory.CreateAsync(companyId);
+    if (await db.Branches.AnyAsync(b => b.BranchCode == code))
+        return Results.Json(new { Error = "DuplicateBranchCode", Message = $"Branch code {code} already exists." }, statusCode: 409);
+    var me = await resolver.ResolveAsync(user);
+    var branch = new Branch { BranchCode = code!, BranchName = name!, Address = address, IsActive = true, CreatedAt = DateTime.UtcNow,
+        UpdatedAt = DateTime.UtcNow, UpdatedByUserId = me.UserId, UpdatedByName = me.DisplayName ?? me.Email };
+    db.Branches.Add(branch);
+    try { await db.SaveChangesAsync(); }
+    catch (DbUpdateException ex) when (BranchStock.IsUniqueViolation(ex))
+    { return Results.Json(new { Error = "DuplicateBranchCode", Message = $"Branch code {code} already exists." }, statusCode: 409); }
+    return Results.Ok(new { Message = "Branch created.", branch.BranchId, branch.BranchCode });
+}).RequireAuthorization(Policies.TenantAdmin);
+
+tenant.MapPut("/branches/{branchId:int}", async (int companyId, int branchId, BranchRequest request, ITenantCrmDbContextFactory factory,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
+{
+    var (code, name, address, error) = BranchInput.Normalize(request);
+    if (error is not null) return Results.Json(new { Error = "InvalidBranch", Message = error }, statusCode: 400);
+    await using var db = await factory.CreateAsync(companyId);
+    var branch = await db.Branches.FirstOrDefaultAsync(b => b.BranchId == branchId);
+    if (branch is null) return Results.NotFound(new { Error = "BranchNotFound", Message = $"Branch {branchId} not found." });
+    if (branchId == BranchDefaults.MainBranchId && code != BranchDefaults.MainBranchCode)
+        return Results.Json(new { Error = "MainBranchCode", Message = "The MAIN branch code cannot be changed." }, statusCode: 400);
+    if (await db.Branches.AnyAsync(b => b.BranchCode == code && b.BranchId != branchId))
+        return Results.Json(new { Error = "DuplicateBranchCode", Message = $"Branch code {code} already exists." }, statusCode: 409);
+    var me = await resolver.ResolveAsync(user);
+    branch.BranchCode = code!; branch.BranchName = name!; branch.Address = address;
+    branch.UpdatedAt = DateTime.UtcNow; branch.UpdatedByUserId = me.UserId; branch.UpdatedByName = me.DisplayName ?? me.Email;
+    try { await db.SaveChangesAsync(); }
+    catch (DbUpdateException ex) when (BranchStock.IsUniqueViolation(ex))
+    { return Results.Json(new { Error = "DuplicateBranchCode", Message = $"Branch code {code} already exists." }, statusCode: 409); }
+    return Results.Ok(new { Message = "Branch updated.", branch.BranchId, branch.BranchCode });
+}).RequireAuthorization(Policies.TenantAdmin);
+
+// Deactivation is refused while the branch still holds stock (move it out with a transfer first),
+// and MAIN can never be deactivated. The check and the update are one atomic statement.
+tenant.MapPost("/branches/{branchId:int}/deactivate", async (int companyId, int branchId, ITenantCrmDbContextFactory factory,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
+{
+    if (branchId == BranchDefaults.MainBranchId)
+        return Results.Json(new { Error = "MainBranch", Message = "The MAIN branch cannot be deactivated." }, statusCode: 400);
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    var name = me.DisplayName ?? me.Email;
+    var rows = await db.Database.ExecuteSqlInterpolatedAsync($@"
+UPDATE dbo.Branches SET IsActive = 0, UpdatedAt = SYSUTCDATETIME(), UpdatedByUserId = {me.UserId}, UpdatedByName = {name}
+WHERE BranchId = {branchId} AND IsActive = 1
+  AND NOT EXISTS (SELECT 1 FROM dbo.BranchInventories WITH (UPDLOCK, HOLDLOCK) WHERE BranchId = {branchId} AND Quantity > 0);");
+    if (rows == 1) return Results.Ok(new { Message = "Branch deactivated.", BranchId = branchId });
+    var branch = await db.Branches.AsNoTracking().FirstOrDefaultAsync(b => b.BranchId == branchId);
+    if (branch is null) return Results.NotFound(new { Error = "BranchNotFound", Message = $"Branch {branchId} not found." });
+    if (!branch.IsActive) return Results.Ok(new { Message = "Branch was already inactive.", BranchId = branchId });
+    var units = await db.BranchInventories.Where(b => b.BranchId == branchId).SumAsync(b => (decimal?)b.Quantity) ?? 0m;
+    return Results.Json(new { Error = "BranchHasStock",
+        Message = $"Branch {branch.BranchCode} still holds {SaleResult.Qty(units)} unit(s). Transfer the stock to another branch before deactivating." },
+        statusCode: 409);
+}).RequireAuthorization(Policies.TenantAdmin);
+
+tenant.MapPost("/branches/{branchId:int}/activate", async (int companyId, int branchId, ITenantCrmDbContextFactory factory,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var branch = await db.Branches.FirstOrDefaultAsync(b => b.BranchId == branchId);
+    if (branch is null) return Results.NotFound(new { Error = "BranchNotFound", Message = $"Branch {branchId} not found." });
+    if (!branch.IsActive)
+    {
+        var me = await resolver.ResolveAsync(user);
+        branch.IsActive = true; branch.UpdatedAt = DateTime.UtcNow; branch.UpdatedByUserId = me.UserId; branch.UpdatedByName = me.DisplayName ?? me.Email;
+        await db.SaveChangesAsync();
+    }
+    return Results.Ok(new { Message = "Branch active.", BranchId = branchId });
+}).RequireAuthorization(Policies.TenantAdmin);
+
+// Stock held at one branch (Available). Any tenant role: Staff need product availability for sales.
+tenant.MapGet("/branches/{branchId:int}/inventory", async (int companyId, int branchId, ITenantCrmDbContextFactory factory) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    if (!await db.Branches.AnyAsync(b => b.BranchId == branchId))
+        return Results.NotFound(new { Error = "BranchNotFound", Message = $"Branch {branchId} not found." });
+    return Results.Ok(await db.BranchInventories.AsNoTracking()
+        .Where(b => b.BranchId == branchId && b.Bucket == StockBuckets.Available)
+        .OrderBy(b => b.Product!.ProductName)
+        .Select(b => new
+        {
+            b.ProductId, b.Product!.ProductCode, b.Product.ProductName, b.Product.IsActive,
+            QuantityOnHand = b.Quantity,
+            ReorderLevel = db.Inventories.Where(i => i.ProductId == b.ProductId).Select(i => (decimal?)i.ReorderLevel).FirstOrDefault() ?? 0m,
+            b.UpdatedAt
+        }).ToListAsync());
+});
+
+// ---------- Phase 8C: stock transfers (Manager/Admin) ----------
+tenant.MapPost("/stock-transfers", async (int companyId, CreateTransferRequest request, ITenantCrmDbContextFactory factory,
+    TransferService transfers, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    var items = (request.Items ?? []).Select(i => (i.ProductId, i.Quantity)).ToList();
+    var result = await transfers.CreateAsync(db, request.FromBranchId, request.ToBranchId, items, request.Notes,
+        request.ClientRequestId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
+    return result switch
+    {
+        TransferResult.Created c => Results.Ok(new
+        {
+            Message = $"Transfer {c.TransferNumber} completed.", c.StockTransferId, c.TransferNumber, Duplicate = false,
+            Items = c.Lines.Select(l => new { l.ProductId, l.Quantity, l.FromRemaining, l.ToNewBalance })
+        }),
+        TransferResult.Duplicate d => Results.Ok(new
+        {
+            Message = $"Transfer {d.TransferNumber} was already submitted; no additional stock was moved.",
+            d.StockTransferId, d.TransferNumber, Duplicate = true
+        }),
+        TransferResult.InsufficientStock s => Results.Json(new
+        {
+            Error = "InsufficientStock", s.Message,
+            Items = s.Lines.Select(l => new { l.ProductId, l.ProductCode, l.ProductName, l.Requested, l.Available, l.BranchId, l.BranchCode })
+        }, statusCode: StatusCodes.Status409Conflict),
+        TransferResult.Invalid v => Results.Json(new { Error = v.Code, v.Message, v.Details }, statusCode: StatusCodes.Status400BadRequest),
+        _ => Results.StatusCode(StatusCodes.Status500InternalServerError)
+    };
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+
+tenant.MapGet("/stock-transfers", async (int companyId, int? branchId, int? take, ITenantCrmDbContextFactory factory) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var q = db.StockTransfers.AsNoTracking().AsQueryable();
+    if (branchId is int b) q = q.Where(t => t.FromBranchId == b || t.ToBranchId == b);
+    return Results.Ok(await q.OrderByDescending(t => t.StockTransferId).Take(Math.Clamp(take ?? 200, 1, 1000))
+        .Select(t => new
+        {
+            t.StockTransferId, t.TransferNumber, t.Status, t.CreatedAt, t.CompletedAt, t.CreatedByName, t.Notes,
+            t.FromBranchId, FromBranchCode = t.FromBranch!.BranchCode, t.ToBranchId, ToBranchCode = t.ToBranch!.BranchCode,
+            TotalUnits = t.Items.Sum(i => i.Quantity),
+            Items = t.Items.Select(i => new { i.ProductId, i.Product!.ProductCode, i.Product.ProductName, i.Quantity })
+        }).ToListAsync());
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+
+// Phase 8B: stock movement history (audit). Manager/Admin. Phase 8C: ?branchId= (NULL-branch history counts as MAIN).
 tenant.MapGet("/stock-movements", async (
-    int companyId, int? productId, int? orderId, int? take, ITenantCrmDbContextFactory factory) =>
+    int companyId, int? productId, int? orderId, int? branchId, int? take, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
     var q = db.StockMovements.AsNoTracking().AsQueryable();
     if (productId is int p) q = q.Where(m => m.ProductId == p);
     if (orderId is int o) q = q.Where(m => m.OrderId == o);
+    if (branchId is int br) q = q.Where(m => (m.BranchId ?? BranchDefaults.MainBranchId) == br);
     return Results.Ok(await q.OrderByDescending(m => m.StockMovementId)
         .Take(Math.Clamp(take ?? 200, 1, 1000))
         .Select(m => new
@@ -380,8 +543,9 @@ tenant.MapPost("/inventory", async (
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
-    var result = await ledger.SetStockAsync(tenantDb, inventory.ProductId, inventory.QuantityOnHand, inventory.ReorderLevel,
-        null, createOnly: true, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
+    // Phase 8C: first stock record for a product is placed at MAIN.
+    var result = await ledger.SetStockAsync(tenantDb, BranchDefaults.MainBranchId, inventory.ProductId, inventory.QuantityOnHand,
+        inventory.ReorderLevel, null, createOnly: true, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
     return result switch
     {
         StockSetResult.Ok ok => Results.Ok(new { Message = "Inventory updated successfully!", ok.InventoryId }),
@@ -424,16 +588,17 @@ tenant.MapGet("/inventory", async (int companyId, ITenantCrmDbContextFactory fac
         x.LastUpdatedAt
     }).OrderBy(x => x.ProductName).ToListAsync());
 });
-tenant.MapPut("/inventory/{productId:int}", async (int companyId, int productId, InventoryUpdate request, ITenantCrmDbContextFactory factory,
+// Phase 8C: Set Stock counts ONE branch (?branchId=, default MAIN). The company total changes by the same delta.
+tenant.MapPut("/inventory/{productId:int}", async (int companyId, int productId, int? branchId, InventoryUpdate request, ITenantCrmDbContextFactory factory,
     InventoryLedger ledger, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
 {
     await using var db = await factory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
-    var result = await ledger.SetStockAsync(db, productId, request.QuantityOnHand, request.ReorderLevel,
+    var result = await ledger.SetStockAsync(db, branchId, productId, request.QuantityOnHand, request.ReorderLevel,
         request.Reason, createOnly: false, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct);
     return result switch
     {
-        StockSetResult.Ok ok => Results.Ok(new { ok.InventoryId, ok.ProductId, ok.QuantityOnHand, ok.ReorderLevel, ok.Change }),
+        StockSetResult.Ok ok => Results.Ok(new { ok.InventoryId, ok.ProductId, ok.BranchId, ok.BranchQuantity, ok.QuantityOnHand, ok.ReorderLevel, ok.Change }),
         StockSetResult.Invalid v => Results.BadRequest(v.Message),
         StockSetResult.NotFound n => Results.NotFound(n.Message),
         StockSetResult.Conflict c => Results.Conflict(c.Message),
@@ -502,7 +667,7 @@ tenant.MapGet("/reports/sales", async (
 {
     await using var db = await factory.CreateAsync(companyId);
     return Results.Ok(await db.Orders.AsNoTracking().OrderByDescending(o => o.OrderDate)
-        .Select(o => new { o.OrderId, o.CustomerId, o.OrderDate, o.Status, o.TotalAmount })
+        .Select(o => new { o.OrderId, o.CustomerId, o.OrderDate, o.Status, o.TotalAmount, o.BranchId })
         .ToListAsync());
 }); // any tenant role: this is the order list used by the Sales screen (Staff: sales and orders)
 
@@ -514,7 +679,28 @@ app.Run();
 // Records must stay at the very bottom
 public record CreateCompanyRequest(Company Company, CompanyDatabase CompanyDb);
 // Phase 8B: optional ClientRequestId = idempotency key (the desktop client always sends one).
-public record CreateOrderRequest(int CustomerId, List<CreateOrderItemRequest>? Items, Guid? ClientRequestId = null);
+// Phase 8C: optional BranchId = selling branch (default MAIN).
+public record CreateOrderRequest(int CustomerId, List<CreateOrderItemRequest>? Items, Guid? ClientRequestId = null, int? BranchId = null);
+public record BranchRequest(string? BranchCode, string? BranchName, string? Address);
+public record CreateTransferRequest(int FromBranchId, int ToBranchId, List<CreateOrderItemRequest>? Items, string? Notes = null, Guid? ClientRequestId = null);
+
+public static class BranchInput
+{
+    private static readonly System.Text.RegularExpressions.Regex CodePattern = new("^[A-Z0-9][A-Z0-9_-]{1,19}$");
+
+    public static (string? Code, string? Name, string? Address, string? Error) Normalize(BranchRequest request)
+    {
+        var code = request.BranchCode?.Trim().ToUpperInvariant() ?? "";
+        var name = request.BranchName?.Trim() ?? "";
+        var address = string.IsNullOrWhiteSpace(request.Address) ? null : request.Address.Trim();
+        if (!CodePattern.IsMatch(code))
+            return (null, null, null, "Branch code must be 2-20 characters: letters, digits, '-' or '_' (e.g. DVO-01).");
+        if (name.Length is 0 or > 150) return (null, null, null, "Branch name is required (max 150 characters).");
+        if (address is { Length: > 300 }) return (null, null, null, "Address may be at most 300 characters.");
+        return (code, name, address, null);
+    }
+}
 public record CreateOrderItemRequest(int ProductId, int Quantity);
 public record UpdateStatusRequest(string Status);
-public record InventoryUpdate(decimal QuantityOnHand, decimal ReorderLevel, string? Reason = null);
+// Phase 8C: ReorderLevel optional (company-wide); null keeps the current value.
+public record InventoryUpdate(decimal QuantityOnHand, decimal? ReorderLevel, string? Reason = null);

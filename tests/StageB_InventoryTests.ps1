@@ -56,6 +56,8 @@ $histItemsBefore  = Scalar "SELECT CONCAT(COUNT(*), ':', CHECKSUM_AGG(BINARY_CHE
 $histInvBefore    = Scalar "SELECT CONCAT(COUNT(*), ':', CHECKSUM_AGG(BINARY_CHECKSUM(InventoryId, ProductId, QuantityOnHand, ReorderLevel, LastUpdatedAt))) FROM dbo.Inventories"
 $maxOrderBefore   = [int](Scalar "SELECT ISNULL(MAX(OrderId),0) FROM dbo.Orders")
 $stockPositive    = [int](Scalar "SELECT COUNT(*) FROM dbo.Inventories WHERE QuantityOnHand > 0")
+# Orders that already carried an idempotency key before this migration (real Stage B sales in newer backups).
+$keyedBefore = [int](Scalar "IF COL_LENGTH('dbo.Orders','ClientRequestId') IS NULL SELECT 0 ELSE EXEC('SELECT COUNT(*) FROM dbo.Orders WHERE ClientRequestId IS NOT NULL')")
 
 & sqlcmd -S $Server -E -I -b -d $testTenant -i (Join-Path $root 'DB_SCRIPTS\Phase8B_Tenant_Up.sql') | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Tenant Phase8B script failed on test tenant." }
@@ -73,9 +75,16 @@ $opening = [int](Scalar "SELECT COUNT(*) FROM dbo.StockMovements WHERE MovementT
 Assert-True 'M4 one OpeningBalance per stocked product' ($opening -eq $stockPositive) "opening=$opening stocked=$stockPositive"
 $recon = "SELECT COUNT(*) FROM dbo.Inventories i LEFT JOIN (SELECT ProductId, SUM(QuantityChange) t FROM dbo.StockMovements WHERE Bucket='Available' GROUP BY ProductId) m ON m.ProductId=i.ProductId WHERE i.QuantityOnHand <> ISNULL(m.t,0)"
 Assert-True 'M5 ledger reconciles with Inventories after migration' ((Scalar $recon) -eq '0')
-Assert-True 'M6 historical orders have no ClientRequestId' ((Scalar "SELECT COUNT(*) FROM dbo.Orders WHERE ClientRequestId IS NOT NULL") -eq '0')
+Assert-True 'M6 migration did not assign ClientRequestId to any existing order' ([int](Scalar "SELECT COUNT(*) FROM dbo.Orders WHERE ClientRequestId IS NOT NULL") -eq $keyedBefore) "keyedBefore=$keyedBefore"
+$maxMoveAfterMigration = [long](Scalar "SELECT ISNULL(MAX(StockMovementId),0) FROM dbo.StockMovements")
 & sqlcmd -S $Server -E -I -b -d $testTenant -i (Join-Path $root 'DB_SCRIPTS\Phase8B_Tenant_Up.sql') | Out-Null
 Assert-True 'M7 tenant script is idempotent (re-run is a no-op)' ($LASTEXITCODE -eq 0 -and [int](Scalar "SELECT COUNT(*) FROM dbo.StockMovements WHERE MovementType='OpeningBalance'") -eq $opening)
+
+# Later stages (8C+) are applied on top so the current API build runs against its schema.
+foreach ($s in Get-ChildItem (Join-Path $root 'DB_SCRIPTS') -Filter 'Phase8*_Tenant_Up.sql' | Where-Object Name -ne 'Phase8B_Tenant_Up.sql' | Sort-Object Name) {
+    & sqlcmd -S $Server -E -I -b -d $testTenant -i $s.FullName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Tenant script $($s.Name) failed on test tenant." }
+}
 
 # ---------- provisioning ----------
 $env:ConnectionStrings__MasterCrm = "Server=$Server;Database=$testMaster;Trusted_Connection=True;TrustServerCertificate=True;"
@@ -256,7 +265,7 @@ try {
     # 9. Historical orders unchanged
     Assert-True 'T9 historical Orders unchanged' ($histOrdersBefore -eq (Scalar "SELECT CONCAT(COUNT(*), ':', CHECKSUM_AGG(BINARY_CHECKSUM(OrderId, CustomerId, OrderDate, TotalAmount, Status))) FROM dbo.Orders WHERE OrderId <= $maxOrderBefore"))
     Assert-True 'T9b historical OrderItems unchanged' ($histItemsBefore -eq (Scalar "SELECT CONCAT(COUNT(*), ':', CHECKSUM_AGG(BINARY_CHECKSUM(OrderItemId, OrderId, ProductId, Quantity, UnitPrice))) FROM dbo.OrderItems WHERE OrderId <= $maxOrderBefore"))
-    Assert-True 'T9c no movement references a historical order' ((Scalar "SELECT COUNT(*) FROM dbo.StockMovements WHERE OrderId <= $maxOrderBefore") -eq '0')
+    Assert-True 'T9c tests created no movement against a pre-existing order' ((Scalar "SELECT COUNT(*) FROM dbo.StockMovements WHERE OrderId <= $maxOrderBefore AND StockMovementId > $maxMoveAfterMigration") -eq '0')
     $nonTestInv = "SELECT CONCAT(COUNT(*), ':', CHECKSUM_AGG(BINARY_CHECKSUM(InventoryId, ProductId, QuantityOnHand, ReorderLevel, LastUpdatedAt))) FROM dbo.Inventories WHERE ProductId NOT IN (SELECT ProductId FROM dbo.Products WHERE ProductCode LIKE 'STAGEB-%')"
     Assert-True 'T9d pre-existing inventory rows unchanged' ($histInvBefore -eq (Scalar $nonTestInv))
 

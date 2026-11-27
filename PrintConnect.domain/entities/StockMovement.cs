@@ -46,5 +46,7 @@ namespace PrintConnect.domain.Entities
         public const string Sale = "Sale";                     // completed (Paid) sale
         public const string Adjustment = "Adjustment";         // manual Set Stock
         public const string StockCreated = "StockCreated";     // first inventory record for a product
+        public const string TransferOut = "TransferOut";       // Phase 8C: leaves the source branch
+        public const string TransferIn = "TransferIn";         // Phase 8C: arrives at the destination branch
     }
 }
