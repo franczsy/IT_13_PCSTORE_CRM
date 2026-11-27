@@ -124,7 +124,8 @@ internal sealed class NavButton : Button
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
         using (var font = new Font("Segoe UI", 10f, active ? FontStyle.Bold : FontStyle.Regular))
             TextRenderer.DrawText(g, Text, font, new Rectangle((int)(10 * k) + iconBox, 0, Width - iconBox - (int)(16 * k), Height), color,
-                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding |
+                TextFormatFlags.NoPrefix); // Phase 8D: show "&" literally ("Returns & Rejections")
         if (Focused && ShowFocusCues)
         {
             using var pen = new Pen(CrmTheme.Secondary) { DashStyle = DashStyle.Dot };

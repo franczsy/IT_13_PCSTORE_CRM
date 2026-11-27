@@ -64,6 +64,10 @@ $maxOrderBefore = [int](Scalar "SELECT ISNULL(MAX(OrderId),0) FROM dbo.Orders")
 $maxMoveBefore = [long](Scalar "SELECT ISNULL(MAX(StockMovementId),0) FROM dbo.StockMovements")
 $companyTotalBefore = [decimal](Scalar "SELECT ISNULL(SUM(QuantityOnHand),0) FROM dbo.Inventories")
 
+$preMigrated = (Scalar "SELECT CASE WHEN OBJECT_ID('dbo.Branches') IS NULL THEN 0 ELSE 1 END") -eq '1'
+$branchSigSql = "SELECT CONCAT(COUNT(*), ':', CHECKSUM_AGG(BINARY_CHECKSUM(BranchId, BranchCode, IsActive)))  FROM dbo.Branches"
+$binvSigSql = "SELECT CONCAT(COUNT(*), ':', CHECKSUM_AGG(BINARY_CHECKSUM(BranchId, ProductId, Bucket, Quantity))) FROM dbo.BranchInventories"
+if ($preMigrated) { $branchSigBefore = Scalar $branchSigSql; $binvSigBefore = Scalar $binvSigSql }
 & sqlcmd -S $Server -E -I -b -d $testTenant -i (Join-Path $root 'DB_SCRIPTS\Phase8C_Tenant_Up.sql') | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Phase8C script failed on test tenant." }
 
@@ -87,13 +91,23 @@ $stageBRecon = "SELECT COUNT(*) FROM dbo.Inventories i LEFT JOIN (SELECT Product
 # ---------- migration checks ----------
 Assert-True 'M1 Inventories (company totals) unchanged by migration' ($invBefore -eq (Scalar $invSig)) "$invBefore"
 Assert-True 'M2 company-wide stock total before = after' ($companyTotalBefore -eq [decimal](Scalar "SELECT SUM(Quantity) FROM dbo.BranchInventories WHERE Bucket='Available'")) "total=$companyTotalBefore"
-Assert-True 'M3 MAIN branch created with ID 1 (only branch)' ((Scalar "SELECT CONCAT(COUNT(*), ':', MIN(BranchId), ':', MIN(BranchCode), ':', MIN(CAST(IsActive AS int))) FROM dbo.Branches") -eq '1:1:MAIN:1')
-Assert-True 'M4 one MAIN stock row per inventory row, equal quantities' ((Scalar "SELECT COUNT(*) FROM dbo.Inventories i LEFT JOIN dbo.BranchInventories b ON b.ProductId=i.ProductId AND b.BranchId=1 AND b.Bucket='Available' WHERE b.Quantity IS NULL OR b.Quantity <> i.QuantityOnHand") -eq '0' -and (Scalar "SELECT COUNT(*) FROM dbo.BranchInventories") -eq (Scalar "SELECT COUNT(*) FROM dbo.Inventories"))
-Assert-True 'M5 movement history untouched, no duplicate opening balances' ($ledgerBefore -eq (Scalar $ledgerSig) -and (Scalar "SELECT COUNT(*) FROM dbo.StockMovements WHERE BranchId IS NOT NULL") -eq '0')
+if ($preMigrated) { Assert-True 'M3 (backup already at Stage C) branches unchanged, MAIN = ID 1' ($branchSigBefore -eq (Scalar $branchSigSql) -and (Scalar "SELECT BranchCode FROM dbo.Branches WHERE BranchId=1") -eq 'MAIN') }
+else { Assert-True 'M3 MAIN branch created with ID 1 (only branch)' ((Scalar "SELECT CONCAT(COUNT(*), ':', MIN(BranchId), ':', MIN(BranchCode), ':', MIN(CAST(IsActive AS int))) FROM dbo.Branches") -eq '1:1:MAIN:1') }
+if ($preMigrated) { Assert-True 'M4 (backup already at Stage C) branch stock unchanged by re-applying Phase8C' ($binvSigBefore -eq (Scalar $binvSigSql)) }
+else { Assert-True 'M4 one MAIN stock row per inventory row, equal quantities' ((Scalar "SELECT COUNT(*) FROM dbo.Inventories i LEFT JOIN dbo.BranchInventories b ON b.ProductId=i.ProductId AND b.BranchId=1 AND b.Bucket='Available' WHERE b.Quantity IS NULL OR b.Quantity <> i.QuantityOnHand") -eq '0' -and (Scalar "SELECT COUNT(*) FROM dbo.BranchInventories") -eq (Scalar "SELECT COUNT(*) FROM dbo.Inventories")) }
+if ($preMigrated) { Assert-True 'M5 (backup already at Stage C) movement history untouched' ($ledgerBefore -eq (Scalar $ledgerSig)) }
+else { Assert-True 'M5 movement history untouched, no duplicate opening balances' ($ledgerBefore -eq (Scalar $ledgerSig) -and (Scalar "SELECT COUNT(*) FROM dbo.StockMovements WHERE BranchId IS NOT NULL") -eq '0') }
 Assert-True 'M6 historical Orders/OrderItems unchanged; BranchId NULL' ($ordBefore -eq (Scalar $ordSig) -and $itemBefore -eq (Scalar $itemSig) -and (Scalar "SELECT COUNT(*) FROM dbo.Orders WHERE BranchId IS NOT NULL") -eq '0')
 Assert-True 'M7 branch stock reconciles with the ledger' ((Scalar $branchRecon) -eq '0' -and (Scalar $ledgerNoBalance) -eq '0')
 & sqlcmd -S $Server -E -I -b -d $testTenant -i (Join-Path $root 'DB_SCRIPTS\Phase8C_Tenant_Up.sql') | Out-Null
-Assert-True 'M8 Phase8C script is idempotent' ($LASTEXITCODE -eq 0 -and (Scalar "SELECT COUNT(*) FROM dbo.Branches") -eq '1' -and (Scalar "SELECT COUNT(*) FROM dbo.BranchInventories") -eq (Scalar "SELECT COUNT(*) FROM dbo.Inventories"))
+if ($preMigrated) { Assert-True 'M8 Phase8C script is idempotent' ($LASTEXITCODE -eq 0 -and $branchSigBefore -eq (Scalar $branchSigSql) -and $binvSigBefore -eq (Scalar $binvSigSql)) }
+else { Assert-True 'M8 Phase8C script is idempotent' ($LASTEXITCODE -eq 0 -and (Scalar "SELECT COUNT(*) FROM dbo.Branches") -eq '1' -and (Scalar "SELECT COUNT(*) FROM dbo.BranchInventories") -eq (Scalar "SELECT COUNT(*) FROM dbo.Inventories")) }
+
+# Later stages (8D+) on top, so the current API build runs against its schema.
+foreach ($s in Get-ChildItem (Join-Path $root 'DB_SCRIPTS') -Filter 'Phase8*_Tenant_Up.sql' | Where-Object { $_.Name -gt 'Phase8C_Tenant_Up.sql' } | Sort-Object Name) {
+    & sqlcmd -S $Server -E -I -b -d $testTenant -i $s.FullName | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Tenant script $($s.Name) failed on test tenant." }
+}
 
 # ---------- provisioning ----------
 $env:ConnectionStrings__MasterCrm = "Server=$Server;Database=$testMaster;Trusted_Connection=True;TrustServerCertificate=True;"
@@ -175,14 +189,14 @@ try {
     $r = Send 'POST' 'tenant/1/branches' $adm '{"branchCode":"dvo-02","branchName":"Davao Downtown","address":"Downtown, Davao City"}'
     Assert-True 'B1 Admin creates branch (code normalised to DVO-02)' ($r.Status -eq 200 -and $r.Json.branchCode -eq 'DVO-02') "$($r.Status) $($r.Body)"
     $dvo = [int]$r.Json.branchId
-    Assert-True 'B1b new branch ID follows MAIN (2)' ($dvo -eq 2) "id=$dvo"
+    Assert-True 'B1b new branch gets the next ID' ($dvo -gt 1 -and $dvo -eq [int](Scalar "SELECT MAX(BranchId) FROM dbo.Branches")) "id=$dvo"
     Assert-True 'B2 duplicate code -> 409' ((Send 'POST' 'tenant/1/branches' $adm '{"branchCode":"DVO-02","branchName":"Again"}').Status -eq 409)
     Assert-True 'B2b invalid code -> 400' ((Send 'POST' 'tenant/1/branches' $adm '{"branchCode":"x","branchName":"Bad"}').Status -eq 400)
     Assert-True 'B2c missing name -> 400' ((Send 'POST' 'tenant/1/branches' $adm '{"branchCode":"OK-1","branchName":" "}').Status -eq 400)
     Assert-True 'B3 Manager cannot create branches (403)' ((Send 'POST' 'tenant/1/branches' $mgr '{"branchCode":"MGR-1","branchName":"No"}').Status -eq 403)
     Assert-True 'B3b Staff cannot create branches (403)' ((Send 'POST' 'tenant/1/branches' $staff '{"branchCode":"STF-1","branchName":"No"}').Status -eq 403)
     $list = Send 'GET' 'tenant/1/branches' $staff $null
-    Assert-True 'B3c Staff can list branches' ($list.Status -eq 200 -and @($list.Json).Count -eq 2)
+    Assert-True 'B3c Staff can list branches (all of them)' ($list.Status -eq 200 -and @($list.Json).Count -eq [int](Scalar "SELECT COUNT(*) FROM dbo.Branches"))
     $r = Send 'PUT' "tenant/1/branches/$dvo" $adm '{"branchCode":"DVO-02","branchName":"Davao Downtown Branch","address":"C.M. Recto St, Davao City"}'
     Assert-True 'B4 Admin updates branch' ($r.Status -eq 200 -and (Scalar "SELECT BranchName FROM dbo.Branches WHERE BranchId=$dvo") -eq 'Davao Downtown Branch')
     Assert-True 'B4b MAIN code cannot change (400)' ((Send 'PUT' 'tenant/1/branches/1' $adm '{"branchCode":"HQ","branchName":"Main"}').Status -eq 400)

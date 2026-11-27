@@ -116,6 +116,9 @@ internal static class Program
         LoadBranch(main, 1, rtx, ssd);
         Check("sold-out product removed and deselected", SelectedId() == -1 && productPicker.Items.Count == 2 && !createButton.Enabled);
 
+        // ---------------- Phase 8D: ReturnsForm construction and action states (no API) ----------------
+        ReturnsFormChecks();
+
         foreach (var (ok, name, detail) in Results)
             Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  {name}{(ok || detail.Length == 0 ? "" : "  -> " + detail)}");
         var failed = Results.Count(r => !r.Ok);
@@ -124,4 +127,59 @@ internal static class Program
     }
 
     private static void Check(string name, bool ok, string detail = "") => Results.Add((ok, name, detail));
+
+    private static void ReturnsFormChecks()
+    {
+        void SetRole(string role) => typeof(ApiClient).GetProperty("TenantRole")!.SetValue(null, role);
+        using var form = new ReturnsForm();
+        _ = form.Handle;
+        Check("D: ReturnsForm constructs and lays out without an API", true);
+        T Fld<T>(string name) => (T)typeof(ReturnsForm).GetField(name, F)!.GetValue(form)!;
+        void Set(string name, object? v) => typeof(ReturnsForm).GetField(name, F)!.SetValue(form, v);
+        void Invoke(string name) => typeof(ReturnsForm).GetMethod(name, F)!.Invoke(form, null);
+
+        // Order flags drive the lifecycle buttons; Cancel Order also needs Manager/Admin.
+        var order = System.Text.Json.JsonDocument.Parse("""
+            {"orderId":213,"status":"Paid","stockTracked":false,"canCancel":true,"canDispatch":true,"canDeliver":true,"canReturn":false,"canReject":false}
+            """).RootElement.Clone();
+        Set("currentOrder", (System.Text.Json.JsonElement?)order);
+        SetRole("Staff"); Invoke("UpdateOrderButtons");
+        Check("D: Staff on a Paid order: Deliver/Dispatch on, Cancel off (Manager only), Return/Reject off",
+            Fld<Button>("deliverButton").Enabled && Fld<Button>("dispatchButton").Enabled && !Fld<Button>("cancelOrderButton").Enabled &&
+            !Fld<Button>("returnButton").Enabled && !Fld<Button>("rejectButton").Enabled);
+        SetRole("Manager"); Invoke("UpdateOrderButtons");
+        Check("D: Manager on a Paid order: Cancel Order enabled", Fld<Button>("cancelOrderButton").Enabled);
+
+        // Return states drive receive / inspect / decide / cancel.
+        var json = """
+            [{"salesReturnId":5,"returnNumber":"RET-000005","orderId":220,"returnType":"DeliveryRejection","status":"AwaitingReceipt","reason":"refused",
+              "items":[{"salesReturnItemId":9,"productCode":"GPU-1","productName":"RTX","quantity":2,"inspections":[]}]},
+             {"salesReturnId":6,"returnNumber":"RET-000006","orderId":221,"returnType":"CustomerReturn","status":"Inspected","reason":"faulty",
+              "receivingBranchCode":"MAIN","receivedByName":"Staff","receivedAt":"2026-11-27T10:00:00",
+              "items":[{"salesReturnItemId":10,"productCode":"CPU-1","productName":"Ryzen","quantity":3,
+                "inspections":[{"returnInspectionId":31,"quantity":1,"condition":"Resellable","disposition":"AwaitingDecision"},
+                               {"returnInspectionId":32,"quantity":2,"condition":"Defective","disposition":"Quarantined"}]}]}]
+            """;
+        var arr = System.Text.Json.JsonDocument.Parse(json).RootElement.EnumerateArray().Select(e => e.Clone()).ToArray();
+        Set("returns", arr);
+        var grid = Fld<DataGridView>("returnGrid");
+        var table = new System.Data.DataTable(); table.Columns.Add("ID"); table.Columns.Add("Return #");
+        table.Rows.Add(5, "RET-000005"); table.Rows.Add(6, "RET-000006");
+        grid.DataSource = table;
+        grid.CurrentCell = grid.Rows[0].Cells["Return #"];
+        Invoke("ShowReturnDetail");
+        Check("D: rejection awaiting receipt: Receive on, Inspect/Decide off, Cancel off (rejections cannot be withdrawn)",
+            Fld<Button>("receiveButton").Enabled && !Fld<Button>("inspectButton").Enabled && !Fld<Button>("decideButton").Enabled && !Fld<Button>("cancelReturnButton").Enabled);
+        var detail = Fld<DataGridView>("detailGrid");
+        Check("D: uninspected item shown as AwaitingReceipt", detail.Rows.Count == 1 && detail.Rows[0].Cells["Disposition"].Value?.ToString() == "AwaitingReceipt");
+        grid.CurrentCell = grid.Rows[1].Cells["Return #"];
+        Invoke("ShowReturnDetail");
+        Check("D: inspected return lists one row per inspection line with its disposition",
+            detail.Rows.Count == 2 && detail.Rows[0].Cells["Disposition"].Value?.ToString() == "AwaitingDecision" &&
+            detail.Rows[1].Cells["Disposition"].Value?.ToString() == "Quarantined" && detail.Rows[1].Cells["InspectionId"].Value?.ToString() == "32");
+        Check("D: Manager can decide an inspected return; Receive/Inspect off", Fld<Button>("decideButton").Enabled && !Fld<Button>("receiveButton").Enabled && !Fld<Button>("inspectButton").Enabled);
+        SetRole("Staff"); Invoke("UpdateReturnButtons");
+        Check("D: Staff cannot decide (button disabled; API also returns 403)", !Fld<Button>("decideButton").Enabled);
+        SetRole("");
+    }
 }

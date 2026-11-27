@@ -446,7 +446,8 @@ public partial class OrderForm : Form
             {
                 total++;
                 var orderStatus = Str(o, "status");
-                if (orderStatus.Equals("Paid", StringComparison.OrdinalIgnoreCase) || orderStatus.Equals("Delivered", StringComparison.OrdinalIgnoreCase))
+                if (orderStatus.Equals("Paid", StringComparison.OrdinalIgnoreCase) || orderStatus.Equals("Delivered", StringComparison.OrdinalIgnoreCase) ||
+                    orderStatus.Equals("OutForDelivery", StringComparison.OrdinalIgnoreCase))   // Phase 8D: still a paid sale
                 { paid++; paidSales += Decimal(o, "totalAmount"); }
                 else if (orderStatus.Equals("Pending", StringComparison.OrdinalIgnoreCase)) pending++;
                 table.Rows.Add(Int(o, "orderId"), Int(o, "customerId"), customerNames.GetValueOrDefault(Int(o, "customerId"), ""),

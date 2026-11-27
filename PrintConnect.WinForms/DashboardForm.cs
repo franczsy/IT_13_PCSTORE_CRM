@@ -93,6 +93,7 @@ public sealed class DashboardForm : Form
         AddNav("Branches", "", () => OpenPage("Branches", new BranchesForm()), ref y);              // Phase 8C
         AddNav("Stock Transfers", "", () => OpenPage("Stock Transfers", new StockTransfersForm()), ref y); // Phase 8C
         AddNav("Sales Orders", "", () => OpenPage("Sales Orders", new OrderForm()), ref y);
+        AddNav("Returns & Rejections", "", () => OpenPage("Returns & Rejections", new ReturnsForm()), ref y); // Phase 8D
         AddNav("Customer Inquiries", "", () => OpenPage("Customer Inquiries", new Form1()), ref y);
         AddNav("Complaints", "", () => OpenPage("Complaints", new ViewComplaintsForm()), ref y);
         AddNav("Reports", "", () => OpenPage("Reports", new ReportsForm()), ref y);
