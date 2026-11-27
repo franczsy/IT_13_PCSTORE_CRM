@@ -485,7 +485,55 @@ Rule: a **failed preservation checksum after migration goes straight to L4**.
 
 ---
 
-## 11. Decisions needed from you before implementation
+## 12. APPROVED DECISIONS AND REVISED IMPLEMENTATION ORDER (27 Nov 2026)
+
+These **supersede** §2.1, §10 and §11 where they differ.
+
+### 12.1 Roles (from the original proposal), enforced in the API
+| Role | Scope |
+|---|---|
+| Super Admin | Companies, administrator accounts (activate/deactivate), subscriptions, platform settings. **No tenant operational data.** |
+| Admin | Business dashboard and reports, business settings and branches, staff performance oversight. As the business owner, also inherits Manager and Staff permissions inside **its own company only**, so the existing `admin@pcstore.local` workflows keep working. |
+| Manager | Customer records, products and inventory, staff management, leads/promotions/follow-ups. Inherits Staff permissions. |
+| Staff | Authorized customer records, inquiries, product availability, assigned leads/follow-ups, sales and orders |
+
+Stage A mapping of the **existing** endpoints:
+
+| Endpoints | Allowed roles |
+|---|---|
+| `/reports/overview`, `/reports/inventory`, `/reports/complaints` | Admin |
+| Product write, inventory write, suppliers | Admin, Manager |
+| Product/inventory read, customers, inquiries, complaints, orders, `/reports/sales` (the order list used by the Sales screen) | Admin, Manager, Staff |
+| `/companies`, `/devices` | Super Admin |
+
+"Authorized customer records" for Staff (assignment-based visibility) needs a lead/assignment model and is **deferred**. Until then, Staff can read the customer list.
+
+### 12.2 Other decisions
+- **Stock deduction:** approved. New completed sales deduct atomically, overselling is rejected, there is no retroactive deduction, and duplicates are prevented. → Stage B.
+- **Company 1 Admin:** the existing `admin@pcstore.local` is linked (not recreated, credentials untouched) **before** enforcement goes live. The Super Admin is created through the server-side provisioning CLI (§12.4). There is no public registration endpoint.
+- **Returns:** a working WinForms Returns screen is required, with branch-specific return records. → Stage D.
+- **Git:** initialised only after the full source backup. Secrets, DB backups, bin, obj and .vs are excluded. Git does not replace DB backups.
+- **Branch Management and basic Stock Transfers are back in pre-deadline scope.** WinForms screens are required for Branches, Stock Transfers, Returns/Inspections and Super Admin, keeping the current modern UI and sidebar.
+
+### 12.3 Stage order (each stage verified before the next)
+| Stage | Content |
+|---|---|
+| **A** | Backups, live DB preflight, migration readiness, **tenant security** (membership, roles, policies, `/register` closed, provisioning CLI, `/auth/me`, WinForms takes CompanyId from the login) |
+| **B** | Overselling prevention + atomic stock deduction (`BranchInventories`/`StockMovements` foundation for MAIN) |
+| **C** | Branch management, branch inventory, basic stock transfers + WinForms screens |
+| **D** | Returns, inspections, quarantine, write-offs, movement history + WinForms Returns screen |
+| **E** | Super Admin interface: companies, admin accounts, activate/deactivate, suspension, audit view; subscriptions/settings if time allows |
+
+If time runs short, cut subscriptions, promotions and UI polish, never transaction safety.
+
+### 12.4 Stage A schema (master migration `Phase8A_TenantMembershipAndAudit`)
+- `CompanyUsers` and `PlatformAuditLogs` (§3.2, §3.6), plus an idempotent seed of the 4 Identity roles
+- Company suspension columns, subscriptions and settings move to the Stage E migration
+- Tenant DB: **no change in Stage A**
+
+---
+
+## 11. Decisions needed from you before implementation (resolved, see §12)
 1. Confirm the role matrix in §2.1, especially whether Staff may receive and inspect, and whether only Managers may approve.
 2. Confirm that **stock deduction on new sales** should be switched on in Phase 8 (recommended; without it, restocking inflates stock).
 3. Provide the email of the existing account to become **Admin of Company 1**. You supply this when running the M-4 script; it is not stored in any file.

@@ -3,18 +3,26 @@ using Microsoft.EntityFrameworkCore;
 using PrintConnect.domain.entities;
 using PrintConnect.domain.Entities;
 using PrintConnect.infrastructure.Data;
+using Printcconnect.api.Provisioning;
+using Printcconnect.api.Security;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Provisioning CLI runs: keep console output to the command's own result lines.
+if (ProvisioningCli.IsProvisioningCommand(args))
+    builder.Logging.AddFilter("Microsoft", LogLevel.Warning);
 
 // 1. Setup Master CRM Database (M DB)
 builder.Services.AddDbContext<MasterCrmDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("MasterCrm")));
 
-// 2. Setup Identity for Logins
+// 2. Setup Identity for Logins. Phase 8A: roles enabled (AspNetRoles tables already exist).
 builder.Services.AddIdentityApiEndpoints<IdentityUser>()
+    .AddRoles<IdentityRole>()
     .AddEntityFrameworkStores<MasterCrmDbContext>();
 
-builder.Services.AddAuthorization();
+// Phase 8A: tenant membership + role policies, re-checked against the database on every request.
+builder.Services.AddPcStoreAuthorization();
 builder.Services.AddControllers();
 builder.Services.AddOpenApi();
 
@@ -23,12 +31,43 @@ builder.Services.AddScoped<ITenantCrmDbContextFactory, TenantCrmDbContextFactory
 
 var app = builder.Build();
 
+// Phase 8A: server-side account provisioning (no HTTP endpoint). See Provisioning/ProvisioningCli.cs.
+if (ProvisioningCli.IsProvisioningCommand(args))
+{
+    Environment.ExitCode = await ProvisioningCli.RunAsync(app.Services, args);
+    return;
+}
+
 if (app.Environment.IsDevelopment())
 {
     app.MapOpenApi();
 }
 
 app.UseHttpsRedirection();
+
+// Phase 8A: public self-registration is closed. Accounts are created only by the provisioning CLI
+// (Super Admin, initial users) and, from Stage E, by authorized administrators.
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/register", StringComparison.OrdinalIgnoreCase))
+    {
+        context.Response.StatusCode = StatusCodes.Status404NotFound;
+        return;
+    }
+    await next();
+});
+
+// A suspended/unmapped tenant reaching the factory is a 403, not a 500.
+app.Use(async (context, next) =>
+{
+    try { await next(); }
+    catch (TenantUnavailableException ex) when (!context.Response.HasStarted)
+    {
+        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+        await context.Response.WriteAsync(ex.Message);
+    }
+});
+
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapIdentityApi<IdentityUser>();
@@ -48,33 +87,75 @@ var secured = app.MapGroup("")
 secured.MapGet("/auth/check", (System.Security.Claims.ClaimsPrincipal user) =>
     Results.Ok(new { authenticated = user.Identity?.IsAuthenticated == true }));
 
-// ---------- MASTER DB ----------
+// Phase 8A: who am I, which company and role. The desktop client uses this instead of a
+// hard-coded company ID. Returns Master-level facts only.
+secured.MapGet("/auth/me", async (System.Security.Claims.ClaimsPrincipal user, AccessResolver resolver) =>
+{
+    var a = await resolver.ResolveAsync(user);
+    var tenantDenied = a.CompanyId is int cid ? a.DenyTenantReason(cid) : a.DenyTenantReason(-1);
+    return Results.Ok(new
+    {
+        email = a.Email,
+        isSuperAdmin = a.IsSuperAdmin,
+        tenantRole = a.TenantRole,
+        companyId = a.CompanyId,
+        companyName = a.CompanyName,
+        displayName = a.DisplayName,
+        companyActive = a.CompanyActive,
+        membershipActive = a.MembershipActive,
+        canAccessTenant = a.CompanyId is not null && tenantDenied is null,
+        tenantAccessDeniedReason = a.CompanyId is null ? null : tenantDenied
+    });
+});
 
-secured.MapPost("/companies", async (CreateCompanyRequest request, MasterCrmDbContext db) =>
+// ---------- MASTER DB (platform administration: Super Admin only) ----------
+var platform = app.MapGroup("/platform").RequireAuthorization(Policies.PlatformSuperAdmin);
+
+platform.MapPost("/companies", async (CreateCompanyRequest request, MasterCrmDbContext db,
+    System.Security.Claims.ClaimsPrincipal user, HttpContext http) =>
 {
     var company = request.Company;
     var companyDb = request.CompanyDb;
+    company.CompanyId = 0;               // never trust client-supplied keys
+    companyDb.CompanyDatabaseId = 0;
 
+    await using var tx = await db.Database.BeginTransactionAsync();
     db.Companies.Add(company);
     await db.SaveChangesAsync();
 
     companyDb.CompanyId = company.CompanyId;
     db.CompanyDatabases.Add(companyDb);
+    PlatformAudit.Add(db, "Company.Created", true,
+        user.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, user.Identity?.Name,
+        "Company", company.CompanyId.ToString(), company.CompanyId,
+        new { company.CompanyCode, company.CompanyName, companyDb.ServerName, companyDb.DatabaseName },
+        http.Connection.RemoteIpAddress?.ToString());
     await db.SaveChangesAsync();
+    await tx.CommitAsync();
 
     return Results.Ok(new { Message = "Company created successfully!", CompanyId = company.CompanyId });
 });
 
-secured.MapPost("/devices", async (Device device, MasterCrmDbContext db) =>
+platform.MapPost("/devices", async (Device device, MasterCrmDbContext db,
+    System.Security.Claims.ClaimsPrincipal user, HttpContext http) =>
 {
+    device.DeviceId = 0;
     db.Devices.Add(device);
+    await db.SaveChangesAsync();
+    PlatformAudit.Add(db, "Device.Created", true,
+        user.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, user.Identity?.Name,
+        "Device", device.DeviceId.ToString(), device.CompanyId, new { device.DeviceCode, device.DeviceName },
+        http.Connection.RemoteIpAddress?.ToString());
     await db.SaveChangesAsync();
     return Results.Ok(new { Message = "Device added successfully!", DeviceId = device.DeviceId });
 });
 
 // ---------- TENANT DB ----------
+// Phase 8A: every tenant route requires an active membership in {companyId}.
+// Elevated operations add a stricter policy on top. Super Admin has no membership => 403.
+var tenant = app.MapGroup("/tenant/{companyId:int}").RequireAuthorization(Policies.TenantAnyRole);
 
-secured.MapPost("/tenant/{companyId:int}/products", async (
+tenant.MapPost("/products", async (
     int companyId, Product product, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -85,9 +166,9 @@ secured.MapPost("/tenant/{companyId:int}/products", async (
     tenantDb.Products.Add(product);
     await tenantDb.SaveChangesAsync();
     return Results.Ok(new { Message = "Product added successfully!", ProductId = product.ProductId });
-});
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
-secured.MapGet("/tenant/{companyId:int}/products", async (
+tenant.MapGet("/products", async (
     int companyId, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -95,7 +176,7 @@ secured.MapGet("/tenant/{companyId:int}/products", async (
 });
 
 // Inquiry / Complaint / Feedback
-secured.MapPost("/tenant/{companyId:int}/inquiries", async (
+tenant.MapPost("/inquiries", async (
     int companyId, Inquiry inquiry, ITenantCrmDbContextFactory tenantFactory) =>
 {
     // Old desktop builds still send complaints here. Redirect them to the dedicated table.
@@ -122,7 +203,7 @@ secured.MapPost("/tenant/{companyId:int}/inquiries", async (
     return Results.Ok(new { Message = $"{inquiry.Type} submitted successfully!", InquiryId = inquiry.InquiryId });
 });
 
-secured.MapGet("/tenant/{companyId:int}/inquiries", async (
+tenant.MapGet("/inquiries", async (
     int companyId, string? type, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -134,7 +215,7 @@ secured.MapGet("/tenant/{companyId:int}/inquiries", async (
     return Results.Ok(await query.OrderByDescending(x => x.CreatedAt).ToListAsync());
 });
 
-secured.MapPut("/tenant/{companyId:int}/inquiries/{id:int}/status", async (
+tenant.MapPut("/inquiries/{id:int}/status", async (
     int companyId, int id, UpdateStatusRequest request, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -146,7 +227,7 @@ secured.MapPut("/tenant/{companyId:int}/inquiries/{id:int}/status", async (
 });
 
 // Complaints are managed separately from customer inquiries.
-secured.MapPost("/tenant/{companyId:int}/complaints", async (
+tenant.MapPost("/complaints", async (
     int companyId, Complaint complaint, ITenantCrmDbContextFactory factory) =>
 {
     if (string.IsNullOrWhiteSpace(complaint.CustomerName) || string.IsNullOrWhiteSpace(complaint.Subject))
@@ -161,7 +242,7 @@ secured.MapPost("/tenant/{companyId:int}/complaints", async (
     return Results.Ok(new { Message = "Complaint submitted successfully!", complaint.ComplaintId });
 });
 
-secured.MapGet("/tenant/{companyId:int}/complaints", async (
+tenant.MapGet("/complaints", async (
     int companyId, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
@@ -169,7 +250,7 @@ secured.MapGet("/tenant/{companyId:int}/complaints", async (
         .OrderByDescending(c => c.CreatedAt).ToListAsync());
 });
 
-secured.MapPut("/tenant/{companyId:int}/complaints/{id:int}/status", async (
+tenant.MapPut("/complaints/{id:int}/status", async (
     int companyId, int id, UpdateStatusRequest request, ITenantCrmDbContextFactory factory) =>
 {
     if (request.Status is not ("Open" or "In Progress" or "Resolved"))
@@ -182,7 +263,7 @@ secured.MapPut("/tenant/{companyId:int}/complaints/{id:int}/status", async (
     return Results.Ok(complaint);
 });
 
-secured.MapPost("/tenant/{companyId:int}/customers", async (
+tenant.MapPost("/customers", async (
     int companyId, Customer customer, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -191,14 +272,14 @@ secured.MapPost("/tenant/{companyId:int}/customers", async (
     return Results.Ok(new { Message = "Customer added successfully!", CustomerId = customer.CustomerId });
 });
 
-secured.MapGet("/tenant/{companyId:int}/customers", async (
+tenant.MapGet("/customers", async (
     int companyId, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
     return Results.Ok(await tenantDb.Customers.ToListAsync());
 });
 
-secured.MapPost("/tenant/{companyId:int}/orders", async (
+tenant.MapPost("/orders", async (
     int companyId, CreateOrderRequest request, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -238,7 +319,7 @@ secured.MapPost("/tenant/{companyId:int}/orders", async (
     return Results.Ok(new { Message = "Order created successfully!", OrderId = order.OrderId, TotalAmount = order.TotalAmount });
 });
 
-secured.MapGet("/tenant/{companyId:int}/orders", async (
+tenant.MapGet("/orders", async (
     int companyId, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -251,23 +332,23 @@ secured.MapGet("/tenant/{companyId:int}/orders", async (
     return Results.Ok(orders);
 });
 
-secured.MapPost("/tenant/{companyId:int}/suppliers", async (
+tenant.MapPost("/suppliers", async (
     int companyId, Supplier supplier, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
     tenantDb.Suppliers.Add(supplier);
     await tenantDb.SaveChangesAsync();
     return Results.Ok(new { Message = "Supplier added successfully!", SupplierId = supplier.SupplierId });
-});
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
-secured.MapGet("/tenant/{companyId:int}/suppliers", async (
+tenant.MapGet("/suppliers", async (
     int companyId, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
     return Results.Ok(await tenantDb.Suppliers.ToListAsync());
-});
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
-secured.MapPost("/tenant/{companyId:int}/inventory", async (
+tenant.MapPost("/inventory", async (
     int companyId, Inventory inventory, ITenantCrmDbContextFactory tenantFactory) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
@@ -280,11 +361,11 @@ secured.MapPost("/tenant/{companyId:int}/inventory", async (
     tenantDb.Inventories.Add(inventory);
     await tenantDb.SaveChangesAsync();
     return Results.Ok(new { Message = "Inventory updated successfully!", InventoryId = inventory.InventoryId });
-});
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
 
 // Phase 4: validated product and inventory operations (existing database schema).
-secured.MapPut("/tenant/{companyId:int}/products/{id:int}", async (int companyId, int id, Product input, ITenantCrmDbContextFactory factory) =>
+tenant.MapPut("/products/{id:int}", async (int companyId, int id, Product input, ITenantCrmDbContextFactory factory) =>
 {
     if (string.IsNullOrWhiteSpace(input.ProductCode) || string.IsNullOrWhiteSpace(input.ProductName) || input.UnitPrice < 0)
         return Results.BadRequest("Product code/name are required and price must be non-negative.");
@@ -296,16 +377,16 @@ secured.MapPut("/tenant/{companyId:int}/products/{id:int}", async (int companyId
     item.ProductCode = input.ProductCode.Trim(); item.ProductName = input.ProductName.Trim();
     item.UnitPrice = input.UnitPrice; item.IsActive = input.IsActive;
     await db.SaveChangesAsync(); return Results.Ok(item);
-});
-secured.MapDelete("/tenant/{companyId:int}/products/{id:int}", async (int companyId, int id, ITenantCrmDbContextFactory factory) =>
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+tenant.MapDelete("/products/{id:int}", async (int companyId, int id, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
     var item = await db.Products.FindAsync(id);
     if (item == null) return Results.NotFound();
     // Archive rather than deleting historical sales or inventory references.
     item.IsActive = false; await db.SaveChangesAsync(); return Results.NoContent();
-});
-secured.MapGet("/tenant/{companyId:int}/inventory", async (int companyId, ITenantCrmDbContextFactory factory) =>
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+tenant.MapGet("/inventory", async (int companyId, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
     return Results.Ok(await db.Inventories.AsNoTracking().Select(x => new {
@@ -314,7 +395,7 @@ secured.MapGet("/tenant/{companyId:int}/inventory", async (int companyId, ITenan
         x.LastUpdatedAt
     }).OrderBy(x => x.ProductName).ToListAsync());
 });
-secured.MapPut("/tenant/{companyId:int}/inventory/{productId:int}", async (int companyId, int productId, InventoryUpdate request, ITenantCrmDbContextFactory factory) =>
+tenant.MapPut("/inventory/{productId:int}", async (int companyId, int productId, InventoryUpdate request, ITenantCrmDbContextFactory factory) =>
 {
     if (request.QuantityOnHand < 0 || request.ReorderLevel < 0)
         return Results.BadRequest("Stock and reorder level cannot be negative.");
@@ -327,8 +408,8 @@ secured.MapPut("/tenant/{companyId:int}/inventory/{productId:int}", async (int c
     row.ReorderLevel = request.ReorderLevel;
     row.LastUpdatedAt = DateTime.UtcNow;
     await db.SaveChangesAsync(); return Results.Ok(new { row.InventoryId, row.ProductId, row.QuantityOnHand, row.ReorderLevel });
-});
-secured.MapGet("/tenant/{companyId:int}/inventory/summary", async (int companyId, ITenantCrmDbContextFactory factory) =>
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+tenant.MapGet("/inventory/summary", async (int companyId, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
     var products = await db.Products.CountAsync(x => x.IsActive);
@@ -338,7 +419,7 @@ secured.MapGet("/tenant/{companyId:int}/inventory/summary", async (int companyId
 
 // Phase 7: read-only reports backed by the existing tenant tables.
 // After SeparateComplaints migration, reports read the dedicated Complaints table.
-secured.MapGet("/tenant/{companyId:int}/reports/overview", async (
+tenant.MapGet("/reports/overview", async (
     int companyId, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
@@ -354,9 +435,9 @@ secured.MapGet("/tenant/{companyId:int}/reports/overview", async (
     var outOfStock = await db.Products.CountAsync(p => p.IsActive &&
         !db.Inventories.Any(i => i.ProductId == p.ProductId && i.QuantityOnHand > 0));
     return Results.Ok(new { activeProducts, customers, orders, paidSales, complaints, openComplaints, lowStock, outOfStock });
-});
+}).RequireAuthorization(Policies.TenantAdmin);
 
-secured.MapGet("/tenant/{companyId:int}/reports/inventory", async (
+tenant.MapGet("/reports/inventory", async (
     int companyId, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
@@ -373,9 +454,9 @@ secured.MapGet("/tenant/{companyId:int}/reports/inventory", async (
         Status = p.QuantityOnHand <= 0 ? "OUT OF STOCK" :
                  p.QuantityOnHand <= p.ReorderLevel ? "LOW STOCK" : "IN STOCK"
     }));
-});
+}).RequireAuthorization(Policies.TenantAdmin);
 
-secured.MapGet("/tenant/{companyId:int}/reports/complaints", async (
+tenant.MapGet("/reports/complaints", async (
     int companyId, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
@@ -383,16 +464,19 @@ secured.MapGet("/tenant/{companyId:int}/reports/complaints", async (
         .OrderByDescending(i => i.CreatedAt)
         .Select(i => new { i.ComplaintId, i.CustomerName, i.Subject, i.Status, i.CreatedAt })
         .ToListAsync());
-});
+}).RequireAuthorization(Policies.TenantAdmin);
 
-secured.MapGet("/tenant/{companyId:int}/reports/sales", async (
+tenant.MapGet("/reports/sales", async (
     int companyId, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
     return Results.Ok(await db.Orders.AsNoTracking().OrderByDescending(o => o.OrderDate)
         .Select(o => new { o.OrderId, o.CustomerId, o.OrderDate, o.Status, o.TotalAmount })
         .ToListAsync());
-});
+}); // any tenant role: this is the order list used by the Sales screen (Staff: sales and orders)
+
+// Phase 8A: refuse to start if any /tenant or /platform route is missing its policy.
+app.AssertRouteProtection();
 
 app.Run();
 

@@ -4,6 +4,9 @@ using Microsoft.EntityFrameworkCore.Design;
 
 namespace PrintConnect.infrastructure.Data
 {
+    // Thrown when a company is inactive/suspended or has no active database mapping. The API maps it to 403.
+    public sealed class TenantUnavailableException(string message) : Exception(message);
+
     public interface ITenantCrmDbContextFactory
     {
         Task<TenantCrmDbContext> CreateAsync(int companyId);
@@ -22,13 +25,14 @@ namespace PrintConnect.infrastructure.Data
 
         public async Task<TenantCrmDbContext> CreateAsync(int companyId)
         {
+            // Phase 8A: the company itself must be active too (suspension), not only its DB mapping.
             var companyDb = await _masterDb.CompanyDatabases
                 .AsNoTracking()
-                .FirstOrDefaultAsync(x => x.CompanyId == companyId && x.IsActive);
+                .FirstOrDefaultAsync(x => x.CompanyId == companyId && x.IsActive && x.Company!.IsActive);
 
             if (companyDb == null)
             {
-                throw new Exception($"No active database found for Company ID {companyId}");
+                throw new TenantUnavailableException($"Company {companyId} is not available (inactive, suspended or not provisioned).");
             }
 
             var userId = _configuration[$"TenantCredentials:{companyDb.CredentialKey}:UserId"];

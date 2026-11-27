@@ -1,6 +1,7 @@
 @host = http://printconnect-crm.runasp.net
 
-### 1. Register a new User (run once on the live site)
+### 1. (Phase 8A) Public /register is CLOSED and returns 404. Create accounts with the provisioning CLI:
+#    dotnet run --project Printcconnect.api -- provision create-company-user ...  (see PHASE8_STAGE_A_README.md)
 POST {{host}}/register
 Content-Type: application/json
 
@@ -19,10 +20,10 @@ Content-Type: application/json
   "password": "REPLACE_WITH_LOCAL_TEST_PASSWORD"
 }
 
-### 3. Create a new Company (Tenant)
+### 3. Create a new Company (Tenant). Phase 8A: Super Admin token only; route moved to /platform
 # WARNING: "serverName" must be a database server the website can reach.
 # (localdb) only exists on your PC, so a company created with it will fail on the live site.
-POST {{host}}/companies
+POST {{host}}/platform/companies
 Authorization: Bearer {{login.response.body.$.accessToken}}
 Content-Type: application/json
 
@@ -111,7 +112,7 @@ Authorization: Bearer {{login.response.body.$.accessToken}}
 Accept: application/json
 
 ### 12. Add a Device to Master DB
-POST {{host}}/devices
+POST {{host}}/platform/devices
 Authorization: Bearer {{login.response.body.$.accessToken}}
 Content-Type: application/json
 

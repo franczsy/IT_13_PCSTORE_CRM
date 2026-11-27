@@ -44,7 +44,18 @@ namespace PrintConnect.WinForms
                             new AuthenticationHeaderValue("Bearer", token);
                     }
                     await ApiClient.EnsureLoggedInAsync();
-                    MessageBox.Show("Login Successful! Welcome to PC Store CRM.", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    // Phase 8A: resolve company and role from the server.
+                    await ApiClient.LoadSessionAsync();
+                    if (ApiClient.IsSuperAdmin)
+                    {
+                        // Super Admin has no tenant access by design. The platform console arrives in Stage E.
+                        ApiClient.Logout();
+                        MessageBox.Show("This is a platform Super Admin account. It cannot open business (tenant) screens.\n" +
+                                        "The Super Admin console will be available in a later update.",
+                                        "Super Admin", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        return;
+                    }
+                    MessageBox.Show($"Login Successful! Welcome to PC Store CRM.\n{ApiClient.CompanyName} • {ApiClient.TenantRole}", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
 
                     // 3. Open the main dashboard (Form1) and hide the login screen
                     DashboardForm mainForm = new DashboardForm(this);
