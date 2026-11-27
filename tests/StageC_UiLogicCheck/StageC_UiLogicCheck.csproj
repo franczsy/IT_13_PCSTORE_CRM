@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Phase 8C UI check: drives the real OrderForm product-selection logic without showing it,
+       without an API and without a database. Not part of the solution.
+       Run: dotnet run (project option) tests\StageC_UiLogicCheck  (see PHASE8_STAGE_C_README.md) -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\PrintConnect.WinForms\PrintConnect.WinForms.csproj" />
+  </ItemGroup>
+
+</Project>

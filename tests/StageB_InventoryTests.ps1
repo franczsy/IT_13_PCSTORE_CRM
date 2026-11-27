@@ -13,7 +13,8 @@ param(
     [Parameter(Mandatory = $true)][string]$BackupDir,
     [string]$Server = "(localdb)\MSSQLLocalDB",
     [int]$Port = 5298,
-    [string]$ApiBin = ''
+    [string]$ApiBin = '',
+    [string]$DataDir = 'C:\PCStoreCRM_Backups\TestDBs'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -21,7 +22,7 @@ if (-not $ApiBin) { $ApiBin = Join-Path $root 'Printcconnect.api\bin\Debug\net10
 $apiDll = Join-Path $ApiBin 'Printcconnect.api.dll'
 $testMaster = 'PCStoreCRM_Master_StageBTest'
 $testTenant = 'PCStoreCRM_Tenant1_StageBTest'
-$dataDir = 'C:\PCStoreCRM_Backups\TestDBs'
+# Test database files location (-DataDir); use another drive if C: is low on space.
 if (-not (Test-Path $apiDll)) { throw "API build not found: $apiDll" }
 
 function Invoke-Sql([string]$db, [string]$query) {

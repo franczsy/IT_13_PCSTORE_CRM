@@ -438,17 +438,19 @@ tenant.MapPost("/branches/{branchId:int}/activate", async (int companyId, int br
 }).RequireAuthorization(Policies.TenantAdmin);
 
 // Stock held at one branch (Available). Any tenant role: Staff need product availability for sales.
-tenant.MapGet("/branches/{branchId:int}/inventory", async (int companyId, int branchId, ITenantCrmDbContextFactory factory) =>
+// ?availableOnly=true returns only saleable rows (active product, quantity > 0): used by the Sales screen.
+tenant.MapGet("/branches/{branchId:int}/inventory", async (int companyId, int branchId, bool? availableOnly, ITenantCrmDbContextFactory factory) =>
 {
     await using var db = await factory.CreateAsync(companyId);
     if (!await db.Branches.AnyAsync(b => b.BranchId == branchId))
         return Results.NotFound(new { Error = "BranchNotFound", Message = $"Branch {branchId} not found." });
-    return Results.Ok(await db.BranchInventories.AsNoTracking()
-        .Where(b => b.BranchId == branchId && b.Bucket == StockBuckets.Available)
+    var q = db.BranchInventories.AsNoTracking().Where(b => b.BranchId == branchId && b.Bucket == StockBuckets.Available);
+    if (availableOnly == true) q = q.Where(b => b.Quantity > 0 && b.Product!.IsActive);
+    return Results.Ok(await q
         .OrderBy(b => b.Product!.ProductName)
         .Select(b => new
         {
-            b.ProductId, b.Product!.ProductCode, b.Product.ProductName, b.Product.IsActive,
+            b.ProductId, b.Product!.ProductCode, b.Product.ProductName, b.Product.IsActive, b.Product.UnitPrice,
             QuantityOnHand = b.Quantity,
             ReorderLevel = db.Inventories.Where(i => i.ProductId == b.ProductId).Select(i => (decimal?)i.ReorderLevel).FirstOrDefault() ?? 0m,
             b.UpdatedAt

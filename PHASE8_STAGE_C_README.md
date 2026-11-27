@@ -149,6 +149,37 @@ powershell -ExecutionPolicy Bypass -File tests\StageA_SecurityTests.ps1    -Back
 
 ---
 
+## Stage C UI fix: branch-specific product list in Sales Orders
+
+### What changed
+| Area | Behaviour |
+|---|---|
+| Product list | Only products that are **active, have a stock record at the selected branch and have quantity > 0**. Loaded with one call, `GET /branches/{id}/inventory?availableOnly=true`, which also returns `unitPrice`. Without the flag the endpoint is unchanged. |
+| Labels | Each product shows as `RTX 4060 — Available: 10     (GPU-RTX4060)`. The order is sent with the item's internal **ProductId**, never the label text. |
+| Search | The box above the list filters **locally** by product name or code/SKU. There is no API call per keystroke. A single match is auto-selected. A selection that the filter hides is cleared. |
+| Branch change | The list reloads immediately. A product that isn't available at the new branch is cleared, quantities and the estimated total update, and out-of-order responses from quick switching are ignored. |
+| Empty branch | Shows **"No products currently available at this branch."**, and Create Order stays disabled. |
+| Stale-selection guard | Create Order is enabled only when the list belongs to the currently selected branch, is not loading, and a product from that list is selected. The check is repeated at submit. |
+| Server checks | Unchanged. The API still rejects overselling (`Insufficient Stock. Available: X. Requested: Y.`) and archived products, whatever the client sends. |
+
+No database change and no migration were needed.
+
+### Manual test
+1. Sales Orders → Branch **MAIN**. The list shows only MAIN's in-stock products, each with "Available: N".
+2. Type part of a product name, then part of a product code. The list narrows accordingly.
+3. Switch to a branch with fewer products, for example **TEST**. The list changes, and a product that TEST doesn't stock is deselected.
+4. Switch to a branch with no stock. You should see "No products currently available at this branch.", and Create Order is disabled.
+5. Choose a product, set the quantity above "Available", then Create. The result is "Insufficient Stock. Available: X. Requested: Y.", and the form stays open.
+6. Sell the last unit of a product. It disappears from that branch's list after the refresh.
+
+### Extra tests
+```powershell
+# UI logic check: drives the real OrderForm without showing it; no API, no database
+dotnet run --project tests\StageC_UiLogicCheck
+# Any suite can place its test databases on another drive if C: is low on space:
+powershell -ExecutionPolicy Bypass -File tests\StageC_BranchTransferTests.ps1 -BackupDir "<backup folder>" -DataDir "D:\PCStoreCRM_TestWork\TestDBs"
+```
+
 ## Remaining limitations
 - Basic transfers complete immediately; there is no in-transit state yet.
 - Staff are not tied to a branch yet. Any Staff member can choose any active branch.

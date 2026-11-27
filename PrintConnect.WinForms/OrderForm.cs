@@ -26,9 +26,14 @@ public partial class OrderForm : Form
     private readonly DataGridView salesGrid = new() { Dock = DockStyle.Fill };
     private readonly Label countLabel = CrmTheme.Label("Recent orders");
     private readonly List<Choice> customers = new();
-    private readonly List<Choice> products = new();
-    // Phase 8B: available stock per product (from GET inventory), shown next to the estimated total.
-    private readonly Dictionary<int, decimal> stockByProduct = new();
+    // Phase 8C UI: saleable products of the selected branch only (active, quantity > 0), loaded once per
+    // branch change / refresh and filtered locally by the search box (no API call per keystroke).
+    private readonly List<ProductOption> branchProducts = new();
+    private readonly TextBox productSearch = new() { PlaceholderText = "Search product name or code / SKU…" };
+    private int? stockLoadedForBranchId;   // branch the product list belongs to (stale-selection guard)
+    private int stockRequestSeq;           // ignores out-of-order responses when switching branches quickly
+    private bool loadingStock;
+    private bool submitting;
     // Phase 8B: idempotency key. Reused only when the same order is re-submitted after a network failure,
     // so a retry can never deduct stock twice. Cleared after any definitive server answer.
     private Guid? pendingRequestId;
@@ -77,6 +82,14 @@ public partial class OrderForm : Form
     private sealed record Choice(int Id, string Label, decimal Price = 0m)
     {
         public override string ToString() => Label;
+    }
+
+    // The ProductId is used internally; the label is display only.
+    private sealed record ProductOption(int ProductId, string Code, string Name, decimal Price, decimal Available)
+    {
+        public override string ToString() => $"{Name} — Available: {Available:0.##}     ({Code})";
+        public bool Matches(string term) => term.Length == 0 ||
+            Name.Contains(term, StringComparison.OrdinalIgnoreCase) || Code.Contains(term, StringComparison.OrdinalIgnoreCase);
     }
 
     private enum MessageKind { Info, Success, Warning, Error }
@@ -149,7 +162,9 @@ public partial class OrderForm : Form
         form.Controls.Add(branchPicker);
         form.Controls.Add(Caption("CUSTOMER"));
         form.Controls.Add(customerPicker);
-        form.Controls.Add(Caption("PC COMPONENT / PRODUCT"));
+        form.Controls.Add(Caption("PC COMPONENT / PRODUCT (IN STOCK AT THIS BRANCH)"));
+        var searchBox = new SearchField(productSearch) { Dock = DockStyle.Top, Margin = new Padding(0, 0, 0, S(6)) };
+        form.Controls.Add(searchBox);
         form.Controls.Add(productPicker);
         form.Controls.Add(Caption("QUANTITY"));
         form.Controls.Add(quantityPicker);
@@ -235,7 +250,9 @@ public partial class OrderForm : Form
         outer.Controls.Add(statRow);
         outer.Controls.Add(header);
         Controls.Add(outer);
-        productPicker.SelectedIndexChanged += (_, _) => UpdatePrice();
+        productPicker.SelectedIndexChanged += (_, _) => { UpdatePrice(); UpdateCreateEnabled(); };
+        customerPicker.SelectedIndexChanged += (_, _) => UpdateCreateEnabled();
+        productSearch.TextChanged += (_, _) => ApplyProductFilter();
         branchPicker.SelectedIndexChanged += async (_, _) => { if (!loadingBranches) await LoadBranchStockAsync(); };
         quantityPicker.ValueChanged += (_, _) => UpdatePrice();
         createButton.Click += async (_, _) => await CreateOrderAsync();
@@ -344,19 +361,22 @@ public partial class OrderForm : Form
 
     private void UpdatePrice()
     {
-        if (productPicker.SelectedItem is Choice item)
+        if (productPicker.SelectedItem is ProductOption item)
         {
-            var available = stockByProduct.GetValueOrDefault(item.Id);
-            var over = quantityPicker.Value > available;
+            var over = quantityPicker.Value > item.Available;
             var at = branchPicker.SelectedItem is Choice b ? branchCodes.GetValueOrDefault(b.Id, "branch") : "branch";
-            pricePreview.Text = $"Unit price ₱{item.Price:N2}  ×  {quantityPicker.Value:N0}     •     Available at {at}: {available:0.##}" +
+            pricePreview.Text = $"Unit price ₱{item.Price:N2}  ×  {quantityPicker.Value:N0}     •     Available at {at}: {item.Available:0.##}" +
                                 (over ? "  (exceeds stock)" : "");
             pricePreview.ForeColor = over ? CrmTheme.Warning : CrmTheme.Muted;
             totalValue.Text = $"₱{(item.Price * quantityPicker.Value):N2}";
         }
         else
         {
-            pricePreview.Text = "Choose a product to see the estimated total.";
+            pricePreview.ForeColor = CrmTheme.Muted;
+            pricePreview.Text = loadingStock ? "Loading products for this branch…"
+                : branchProducts.Count == 0 ? NoProductsText
+                : productSearch.Text.Trim().Length > 0 && productPicker.Items.Count == 0 ? $"No products match \"{productSearch.Text.Trim()}\" at this branch."
+                : "Choose a product to see the estimated total.";
             totalValue.Text = "₱0.00";
         }
     }
@@ -371,11 +391,8 @@ public partial class OrderForm : Form
         {
             var prefix = $"tenant/{ApiClient.CompanyId}/";
             var oldCustomer = (customerPicker.SelectedItem as Choice)?.Id;
-            var oldProduct = (productPicker.SelectedItem as Choice)?.Id;
             using var customerResponse = await ApiClient.Http.GetAsync(prefix + "customers");
             customerResponse.EnsureSuccessStatusCode();
-            using var productResponse = await ApiClient.Http.GetAsync(prefix + "products");
-            productResponse.EnsureSuccessStatusCode();
             using var ordersResponse = await ApiClient.Http.GetAsync(prefix + "reports/sales");
             ordersResponse.EnsureSuccessStatusCode();
             // Phase 8C: active branches for the selling-branch picker (keeps the current choice; defaults to MAIN).
@@ -398,10 +415,9 @@ public partial class OrderForm : Form
                 branchPicker.SelectedItem = active.FirstOrDefault(x => x.Id == oldBranch) ?? active.FirstOrDefault(x => x.Id == 1) ?? active.FirstOrDefault();
                 loadingBranches = false;
             }
-            // Phase 8B/8C: current stock at the selected branch for the "Available" display.
+            // Phase 8C: saleable products of the selected branch (also refreshes quantities after a sale).
             await LoadBranchStockAsync();
             using var customerDoc = JsonDocument.Parse(await customerResponse.Content.ReadAsStringAsync());
-            using var productDoc = JsonDocument.Parse(await productResponse.Content.ReadAsStringAsync());
             using var orderDoc = JsonDocument.Parse(await ordersResponse.Content.ReadAsStringAsync());
 
             customers.Clear();
@@ -411,20 +427,10 @@ public partial class OrderForm : Form
                 customers.Add(new Choice(Int(c, "customerId"), $"{Str(c, "customerName")}  •  ID {Int(c, "customerId")}"));
                 customerNames[Int(c, "customerId")] = Str(c, "customerName");
             }
-            products.Clear();
-            foreach (var p in productDoc.RootElement.EnumerateArray())
-            {
-                if (p.TryGetProperty("isActive", out var active) && !active.GetBoolean()) continue;
-                products.Add(new Choice(Int(p, "productId"), $"{Str(p, "productCode")}  •  {Str(p, "productName")}", Decimal(p, "unitPrice")));
-            }
             customerPicker.DataSource = null;
             customerPicker.DataSource = customers.ToArray();
-            productPicker.DataSource = null;
-            productPicker.DataSource = products.ToArray();
             if (oldCustomer.HasValue && customers.Any(x => x.Id == oldCustomer))
                 customerPicker.SelectedItem = customers.First(x => x.Id == oldCustomer);
-            if (oldProduct.HasValue && products.Any(x => x.Id == oldProduct))
-                productPicker.SelectedItem = products.First(x => x.Id == oldProduct);
 
             var table = new DataTable();
             table.Columns.Add("Order ID");
@@ -458,10 +464,10 @@ public partial class OrderForm : Form
             dateFilter.SuggestRange(table.Rows.Cast<DataRow>().Select(r => DateTime.TryParse(r["Date"]?.ToString(), out var d) ? d : DateTime.MinValue));
             ApplyOrderFilter();
 
-            if (customers.Count == 0 || products.Count == 0)
-                SetMessage(customers.Count == 0 ? "No customers found. Add customers before creating orders." : "No active products found. Add or reactivate a product first.", MessageKind.Warning);
+            if (customers.Count == 0)
+                SetMessage("No customers found. Add customers before creating orders.", MessageKind.Warning);
             else
-                SetMessage($"Loaded {customers.Count} customers and {products.Count} active products.", MessageKind.Info);
+                ShowStockMessage();
             UpdatePrice();
         }
         catch (Exception ex)
@@ -471,8 +477,8 @@ public partial class OrderForm : Form
         }
         finally
         {
-            createButton.Enabled = customers.Count > 0 && products.Count > 0;
             refreshButton.Enabled = true;
+            UpdateCreateEnabled();
         }
     }
 
@@ -484,12 +490,21 @@ public partial class OrderForm : Form
             branchPicker.Focus();
             return;
         }
-        if (customerPicker.SelectedItem is not Choice customer || productPicker.SelectedItem is not Choice product)
+        if (customerPicker.SelectedItem is not Choice customer || productPicker.SelectedItem is not ProductOption product)
         {
             SetMessage("⚠  Choose a customer and a product first.", MessageKind.Warning);
             (customerPicker.SelectedItem == null ? customerPicker : productPicker).Focus();
             return;
         }
+        // Stale-selection guard: the chosen product must belong to the list loaded for THIS branch.
+        // (The API still validates stock atomically; this only stops submitting an outdated choice.)
+        if (loadingStock || stockLoadedForBranchId != branch.Id || !branchProducts.Any(p => p.ProductId == product.ProductId))
+        {
+            SetMessage("⚠  The product list is being refreshed for the selected branch. Choose the product again.", MessageKind.Warning);
+            UpdateCreateEnabled();
+            return;
+        }
+        submitting = true;
         createButton.Enabled = false;
         var buttonText = createButton.Text;
         createButton.Text = "Creating…";
@@ -497,7 +512,7 @@ public partial class OrderForm : Form
         try
         {
             var quantity = (int)quantityPicker.Value;
-            var signature = $"{branch.Id}|{customer.Id}|{product.Id}|{quantity}";
+            var signature = $"{branch.Id}|{customer.Id}|{product.ProductId}|{quantity}";
             if (pendingRequestId is null || pendingRequestSignature != signature)
             {
                 pendingRequestId = Guid.NewGuid();
@@ -508,7 +523,7 @@ public partial class OrderForm : Form
                 customerId = customer.Id,
                 branchId = branch.Id,
                 clientRequestId = pendingRequestId,
-                items = new[] { new { productId = product.Id, quantity } }
+                items = new[] { new { productId = product.ProductId, quantity } }
             };
             using var response = await ApiClient.Http.PostAsJsonAsync($"tenant/{ApiClient.CompanyId}/orders", order);
             var body = await response.Content.ReadAsStringAsync();
@@ -534,7 +549,7 @@ public partial class OrderForm : Form
                 return;
             }
 
-            var remaining = RemainingStock(body, product.Id);
+            var remaining = RemainingStock(body, product.ProductId);
             var duplicate = body.Contains("\"duplicate\":true", StringComparison.OrdinalIgnoreCase);
             MessageBox.Show(this,
                 duplicate ? "This order was already recorded. No additional stock was deducted."
@@ -556,32 +571,90 @@ public partial class OrderForm : Form
         finally
         {
             createButton.Text = buttonText;
-            createButton.Enabled = customers.Count > 0 && products.Count > 0;
+            submitting = false;
+            UpdateCreateEnabled();
         }
     }
 
     private bool loadingBranches;
 
-    // Phase 8C: stock of the selected branch (used for the "Available" hint; the API is the authority).
+    private const string NoProductsText = "No products currently available at this branch.";
+
+    // Phase 8C UI: loads ONLY the selected branch's saleable products (active, quantity > 0) in one request.
+    // Out-of-order responses (quick branch switching) are ignored via a sequence number. Until the list for
+    // the selected branch has loaded, order creation is disabled.
     private async Task LoadBranchStockAsync()
     {
-        stockByProduct.Clear();
-        if (branchPicker.SelectedItem is Choice branch)
+        var seq = ++stockRequestSeq;
+        var branch = branchPicker.SelectedItem as Choice;
+        var keep = (productPicker.SelectedItem as ProductOption)?.ProductId;
+        loadingStock = true;
+        stockLoadedForBranchId = null;
+        branchProducts.Clear();
+        productPicker.Items.Clear();
+        UpdatePrice();
+        UpdateCreateEnabled();
+
+        var loaded = new List<ProductOption>();
+        string? error = null;
+        if (branch is not null)
         {
             try
             {
-                using var response = await ApiClient.Http.GetAsync($"tenant/{ApiClient.CompanyId}/branches/{branch.Id}/inventory");
+                using var response = await ApiClient.Http.GetAsync(
+                    $"tenant/{ApiClient.CompanyId}/branches/{branch.Id}/inventory?availableOnly=true");
                 response.EnsureSuccessStatusCode();
                 using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
                 foreach (var row in doc.RootElement.EnumerateArray())
-                    stockByProduct[Int(row, "productId")] = Decimal(row, "quantityOnHand");
+                {
+                    var qty = Decimal(row, "quantityOnHand");
+                    var active = !row.TryGetProperty("isActive", out var a) || a.ValueKind != JsonValueKind.False;
+                    if (qty <= 0 || !active) continue;   // defensive: the server already filters
+                    loaded.Add(new ProductOption(Int(row, "productId"), Str(row, "productCode"), Str(row, "productName"),
+                        Decimal(row, "unitPrice"), qty));
+                }
             }
-            catch (Exception ex)
-            {
-                SetMessage("Could not load branch stock. " + ex.Message, MessageKind.Warning);
-            }
+            catch (Exception ex) { error = ex.Message; }
         }
+
+        if (seq != stockRequestSeq) return;   // a newer branch selection is already loading
+        branchProducts.AddRange(loaded.OrderBy(p => p.Name, StringComparer.CurrentCultureIgnoreCase));
+        stockLoadedForBranchId = error is null ? branch?.Id : null;
+        loadingStock = false;
+        ApplyProductFilter(keep);
+        if (error is not null) SetMessage("Could not load products for this branch. " + error, MessageKind.Warning);
+        else ShowStockMessage();
+    }
+
+    // Local filtering (no API call per keystroke). A previous selection is kept only if it is still in the
+    // filtered list for this branch; otherwise nothing is selected (a single search match is auto-selected).
+    private void ApplyProductFilter(int? keepProductId = null)
+    {
+        keepProductId ??= (productPicker.SelectedItem as ProductOption)?.ProductId;
+        var term = productSearch.Text.Trim();
+        var matches = branchProducts.Where(p => p.Matches(term)).ToArray();
+        productPicker.BeginUpdate();
+        productPicker.Items.Clear();
+        productPicker.Items.AddRange(matches.Cast<object>().ToArray());
+        productPicker.EndUpdate();
+        var keep = matches.FirstOrDefault(p => p.ProductId == keepProductId);
+        if (keep is not null) productPicker.SelectedItem = keep;
+        else if (term.Length > 0 && matches.Length == 1) productPicker.SelectedIndex = 0;
+        else productPicker.SelectedIndex = -1;
         UpdatePrice();
+        UpdateCreateEnabled();
+    }
+
+    private void UpdateCreateEnabled() =>
+        createButton.Enabled = !submitting && !loadingStock && customers.Count > 0 &&
+                               branchPicker.SelectedItem is Choice b && stockLoadedForBranchId == b.Id &&
+                               productPicker.SelectedItem is ProductOption;
+
+    private void ShowStockMessage()
+    {
+        var code = branchPicker.SelectedItem is Choice b ? branchCodes.GetValueOrDefault(b.Id, "this branch") : "this branch";
+        if (branchProducts.Count == 0) SetMessage(NoProductsText, MessageKind.Warning);
+        else SetMessage($"{branchProducts.Count:N0} product(s) in stock at {code}. Search by name or code, then choose a product.", MessageKind.Info);
     }
 
     // Phase 8B: structured API errors carry a "message" property.

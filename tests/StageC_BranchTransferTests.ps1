@@ -13,7 +13,8 @@ param(
     [Parameter(Mandatory = $true)][string]$BackupDir,
     [string]$Server = "(localdb)\MSSQLLocalDB",
     [int]$Port = 5297,
-    [string]$ApiBin = ''
+    [string]$ApiBin = '',
+    [string]$DataDir = 'C:\PCStoreCRM_Backups\TestDBs'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -21,7 +22,7 @@ if (-not $ApiBin) { $ApiBin = Join-Path $root 'Printcconnect.api\bin\Debug\net10
 $apiDll = Join-Path $ApiBin 'Printcconnect.api.dll'
 $testMaster = 'PCStoreCRM_Master_StageCTest'
 $testTenant = 'PCStoreCRM_Tenant1_StageCTest'
-$dataDir = 'C:\PCStoreCRM_Backups\TestDBs'
+# Test database files location (-DataDir); use another drive if C: is low on space.
 if (-not (Test-Path $apiDll)) { throw "API build not found: $apiDll" }
 
 function Invoke-Sql([string]$db, [string]$query) {
@@ -230,6 +231,34 @@ try {
     $r1 = Send 'POST' 'tenant/1/orders' $staff (OrderJson $cust 1 @(,@($prod['G'], 2)) $key)
     $r2 = Send 'POST' 'tenant/1/orders' $staff (OrderJson $cust 1 @(,@($prod['G'], 2)) $key)
     Assert-True 'O6 duplicate sale key -> one order, deducted once' ($r2.Json.duplicate -eq $true -and $r2.Json.orderId -eq $r1.Json.orderId -and (BStock 1 $prod['G']) -eq 8)
+
+    # ---------- Sales screen product list (?availableOnly=true) ----------
+    $mainList = Send 'GET' 'tenant/1/branches/1/inventory?availableOnly=true' $staff $null
+    $mainExpected = [int](Scalar "SELECT COUNT(*) FROM dbo.BranchInventories b JOIN dbo.Products p ON p.ProductId=b.ProductId WHERE b.BranchId=1 AND b.Bucket='Available' AND b.Quantity>0 AND p.IsActive=1")
+    $mainItems = @($mainList.Json)
+    Assert-True 'U1 MAIN list = exactly MAIN''s in-stock active products' ($mainList.Status -eq 200 -and $mainItems.Count -eq $mainExpected -and @($mainItems | Where-Object { $_.quantityOnHand -le 0 -or -not $_.isActive }).Count -eq 0) "api=$($mainItems.Count) db=$mainExpected"
+    Assert-True 'U1b list carries unitPrice and productId' (@($mainItems | Where-Object { $null -eq $_.unitPrice -or $_.productId -le 0 }).Count -eq 0)
+    $dvoList = @((Send 'GET' "tenant/1/branches/$dvo/inventory?availableOnly=true" $staff $null).Json)
+    $dvoIds = @($dvoList | ForEach-Object { $_.productId })
+    Assert-True 'U2 DVO-02 list = only DVO-02 in-stock products (A=1 shown, sold-out B hidden)' ($dvoIds -contains $prod['A'] -and $dvoIds -notcontains $prod['B'] -and @($dvoList | Where-Object { $_.productId -eq $prod['A'] })[0].quantityOnHand -eq 1) "ids=$($dvoIds -join ',')"
+    Assert-True 'U2b products stocked only at MAIN are not listed for DVO-02' ($dvoIds -notcontains $prod['H'])
+    $allDvo = @((Send 'GET' "tenant/1/branches/$dvo/inventory" $staff $null).Json | ForEach-Object { $_.productId })
+    Assert-True 'U3 without the flag the endpoint is unchanged (zero rows still listed)' ($allDvo -contains $prod['B'])
+    Send 'PUT' "tenant/1/inventory/$($prod['H'])?branchId=$dvo" $mgr '{"quantityOnHand":2}' | Out-Null
+    Send 'DELETE' "tenant/1/products/$($prod['H'])" $mgr $null | Out-Null
+    $dvoIds2 = @((Send 'GET' "tenant/1/branches/$dvo/inventory?availableOnly=true" $staff $null).Json | ForEach-Object { $_.productId })
+    Assert-True 'U4 archived product with stock is hidden' ($dvoIds2 -notcontains $prod['H'])
+    $r = Send 'POST' 'tenant/1/orders' $staff (OrderJson $cust $dvo @(,@($prod['B'], 1)) (K))
+    Assert-True 'U5 stale/hidden product submitted anyway -> API still rejects (409, Available: 0)' ($r.Status -eq 409 -and $r.Json.message -eq 'Insufficient Stock. Available: 0. Requested: 1.') "$($r.Status) $($r.Json.message)"
+    $r = Send 'POST' 'tenant/1/orders' $staff (OrderJson $cust $dvo @(,@($prod['H'], 1)) (K))
+    Assert-True 'U5b archived product submitted anyway -> 400 ProductInactive' ($r.Status -eq 400 -and $r.Json.error -eq 'ProductInactive')
+    Send 'PUT' "tenant/1/products/$($prod['H'])" $mgr "{`"productCode`":`"STAGEC-H`",`"productName`":`"Stage C test H`",`"unitPrice`":50,`"isActive`":true}" | Out-Null
+    Send 'PUT' "tenant/1/inventory/$($prod['H'])?branchId=$dvo" $mgr '{"quantityOnHand":0}' | Out-Null
+    $before = (@((Send 'GET' "tenant/1/branches/$dvo/inventory?availableOnly=true" $staff $null).Json | Where-Object { $_.productId -eq $prod['A'] }))[0].quantityOnHand
+    Send 'POST' 'tenant/1/orders' $staff (OrderJson $cust $dvo @(,@($prod['A'], 1)) (K)) | Out-Null
+    $afterIds = @((Send 'GET' "tenant/1/branches/$dvo/inventory?availableOnly=true" $staff $null).Json | ForEach-Object { $_.productId })
+    Assert-True 'U6 after selling the last unit the product drops off the branch list' ($before -eq 1 -and $afterIds -notcontains $prod['A'])
+    Send 'PUT' "tenant/1/inventory/$($prod['A'])?branchId=$dvo" $mgr '{"quantityOnHand":1}' | Out-Null   # restore for later checks
 
     # ---------- Transfers ----------
     $r = Send 'POST' 'tenant/1/stock-transfers' $mgr (TransferJson 1 $dvo @(,@($prod['C'], 4)) (K))
