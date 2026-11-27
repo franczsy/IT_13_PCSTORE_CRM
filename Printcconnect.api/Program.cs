@@ -32,6 +32,7 @@ builder.Services.AddScoped<ITenantCrmDbContextFactory, TenantCrmDbContextFactory
 builder.Services.AddScoped<SalesService>();       // Phase 8B
 builder.Services.AddScoped<InventoryLedger>();    // Phase 8B
 builder.Services.AddScoped<TransferService>();    // Phase 8C
+builder.Services.AddScoped<ReturnsService>();     // Phase 8D
 
 var app = builder.Build();
 
@@ -340,6 +341,117 @@ tenant.MapGet("/orders", async (
     return Results.Ok(orders);
 });
 
+// ---------- Phase 8D: order lifecycle, returns and rejections ----------
+// Read / request / receive / inspect: any tenant role. Cancellations and every stock decision: Manager/Admin.
+tenant.MapGet("/orders/lookup", async (int companyId, string? term, int? take, ITenantCrmDbContextFactory factory) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var q = db.Orders.AsNoTracking().AsQueryable();
+    var t = term?.Trim().TrimStart('#') ?? "";
+    if (t.Length > 0)
+        q = int.TryParse(t, out var id) ? q.Where(o => o.OrderId == id || o.Customer!.CustomerName.Contains(t))
+                                        : q.Where(o => o.Customer!.CustomerName.Contains(t));
+    return Results.Ok(await q.OrderByDescending(o => o.OrderId).Take(Math.Clamp(take ?? 50, 1, 200))
+        .Select(o => new { o.OrderId, o.OrderDate, o.Status, o.TotalAmount, o.CustomerId, CustomerName = o.Customer!.CustomerName,
+            SellingBranchCode = db.Branches.Where(b => b.BranchId == (o.BranchId ?? BranchDefaults.MainBranchId)).Select(b => b.BranchCode).FirstOrDefault() })
+        .ToListAsync());
+});
+
+tenant.MapGet("/orders/{orderId:int}/returnable", async (int companyId, int orderId, ITenantCrmDbContextFactory factory, ReturnsService returns, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    return (await returns.GetOrderAsync(db, orderId, ct)).ToHttp();
+});
+
+tenant.MapPost("/orders/{orderId:int}/dispatch", async (int companyId, int orderId, ITenantCrmDbContextFactory factory, ReturnsService returns,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.DispatchAsync(db, orderId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+});
+
+tenant.MapPost("/orders/{orderId:int}/deliver", async (int companyId, int orderId, ITenantCrmDbContextFactory factory, ReturnsService returns,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.DeliverAsync(db, orderId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+});
+
+tenant.MapPost("/orders/{orderId:int}/cancel", async (int companyId, int orderId, ReasonRequest request, ITenantCrmDbContextFactory factory,
+    ReturnsService returns, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.CancelOrderAsync(db, orderId, request.Reason, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+
+tenant.MapPost("/returns", async (int companyId, CreateReturnRequest request, ITenantCrmDbContextFactory factory,
+    ReturnsService returns, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.CreateReturnAsync(db, request.OrderId, request.ReturnType, request.Reason, request.Items, request.ClientRequestId,
+        new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+});
+
+tenant.MapGet("/returns", async (int companyId, string? status, int? orderId, int? take, ITenantCrmDbContextFactory factory) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var q = db.SalesReturns.AsNoTracking().AsQueryable();
+    if (!string.IsNullOrWhiteSpace(status)) q = q.Where(r => r.Status == status);
+    if (orderId is int oid) q = q.Where(r => r.OrderId == oid);
+    return Results.Ok(await q.OrderByDescending(r => r.SalesReturnId).Take(Math.Clamp(take ?? 200, 1, 1000))
+        .Select(r => new
+        {
+            r.SalesReturnId, r.ReturnNumber, r.OrderId, r.ReturnType, r.Status, r.Reason,
+            CustomerName = r.Order!.Customer!.CustomerName,
+            r.SellingBranchId, SellingBranchCode = db.Branches.Where(b => b.BranchId == r.SellingBranchId).Select(b => b.BranchCode).FirstOrDefault(),
+            r.ReceivingBranchId, ReceivingBranchCode = db.Branches.Where(b => b.BranchId == r.ReceivingBranchId).Select(b => b.BranchCode).FirstOrDefault(),
+            r.RequestedAt, r.RequestedByName, r.ReceivedAt, r.ReceivedByName, r.CompletedAt, r.CancelledAt, r.CancelledByName,
+            Items = r.Items.OrderBy(i => i.SalesReturnItemId).Select(i => new
+            {
+                i.SalesReturnItemId, i.OrderItemId, i.ProductId, i.Product!.ProductCode, i.Product.ProductName, i.Quantity, i.UnitPriceSnapshot, i.InspectedAt,
+                Inspections = i.Inspections.OrderBy(x => x.ReturnInspectionId).Select(x => new
+                { x.ReturnInspectionId, x.Quantity, x.Condition, x.Notes, x.Disposition, x.InspectedAt, x.InspectedByName, x.DecidedAt, x.DecidedByName })
+            })
+        }).ToListAsync());
+});
+
+tenant.MapPost("/returns/{returnId:int}/receive", async (int companyId, int returnId, ReceiveReturnRequest request, ITenantCrmDbContextFactory factory,
+    ReturnsService returns, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.ReceiveAsync(db, returnId, request.ReceivingBranchId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+});
+
+tenant.MapPost("/returns/{returnId:int}/inspect", async (int companyId, int returnId, InspectReturnRequest request, ITenantCrmDbContextFactory factory,
+    ReturnsService returns, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.InspectAsync(db, returnId, request.Items, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+});
+
+tenant.MapPost("/returns/{returnId:int}/cancel", async (int companyId, int returnId, ReasonRequest request, ITenantCrmDbContextFactory factory,
+    ReturnsService returns, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.CancelReturnAsync(db, returnId, request.Reason, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+
+tenant.MapPost("/return-inspections/{inspectionId:int}/decide", async (int companyId, int inspectionId, DecideReturnRequest request,
+    ITenantCrmDbContextFactory factory, ReturnsService returns, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
+{
+    await using var db = await factory.CreateAsync(companyId);
+    var me = await resolver.ResolveAsync(user);
+    return (await returns.DecideAsync(db, inspectionId, request.Action, request.Reason, request.SupplierId, request.Reference,
+        new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
+
 // ---------- Phase 8C: branches (read: any tenant role; manage: Admin) ----------
 tenant.MapGet("/branches", async (int companyId, ITenantCrmDbContextFactory factory) =>
 {
@@ -624,7 +736,8 @@ tenant.MapGet("/reports/overview", async (
     var activeProducts = await db.Products.CountAsync(p => p.IsActive);
     var customers = await db.Customers.CountAsync();
     var orders = await db.Orders.CountAsync();
-    var paidSales = await db.Orders.Where(o => o.Status == "Paid" || o.Status == "Delivered")
+    // Phase 8D: out-for-delivery orders are still paid sales; Cancelled / DeliveryRejected are excluded.
+    var paidSales = await db.Orders.Where(o => o.Status == "Paid" || o.Status == "Delivered" || o.Status == "OutForDelivery")
         .SumAsync(o => (decimal?)o.TotalAmount) ?? 0m;
     var complaints = await db.Complaints.CountAsync();
     var openComplaints = await db.Complaints.CountAsync(i => i.Status == "Open");
@@ -684,6 +797,12 @@ public record CreateCompanyRequest(Company Company, CompanyDatabase CompanyDb);
 // Phase 8C: optional BranchId = selling branch (default MAIN).
 public record CreateOrderRequest(int CustomerId, List<CreateOrderItemRequest>? Items, Guid? ClientRequestId = null, int? BranchId = null);
 public record BranchRequest(string? BranchCode, string? BranchName, string? Address);
+// Phase 8D
+public record ReasonRequest(string? Reason);
+public record CreateReturnRequest(int OrderId, string? ReturnType, string? Reason, List<ReturnLineRequest>? Items, Guid? ClientRequestId = null);
+public record ReceiveReturnRequest(int ReceivingBranchId);
+public record InspectReturnRequest(List<InspectLineRequest>? Items);
+public record DecideReturnRequest(string? Action, string? Reason = null, int? SupplierId = null, string? Reference = null);
 public record CreateTransferRequest(int FromBranchId, int ToBranchId, List<CreateOrderItemRequest>? Items, string? Notes = null, Guid? ClientRequestId = null);
 
 public static class BranchInput

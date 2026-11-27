@@ -343,6 +343,362 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
                     b.ToTable("OrderItems");
                 });
 
+            modelBuilder.Entity("PrintConnect.domain.Entities.OrderItemReturnBalance", b =>
+                {
+                    b.Property<int>("OrderItemId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("EligibleQuantity")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ReturnedQuantity")
+                        .HasColumnType("int");
+
+                    b.HasKey("OrderItemId");
+
+                    b.ToTable("OrderItemReturnBalances", t =>
+                        {
+                            t.HasCheckConstraint("CK_OrderItemReturnBalances_Range", "[EligibleQuantity] >= 0 AND [ReturnedQuantity] >= 0 AND [ReturnedQuantity] <= [EligibleQuantity]");
+                        });
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.OrderStatusHistory", b =>
+                {
+                    b.Property<long>("OrderStatusHistoryId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("OrderStatusHistoryId"));
+
+                    b.Property<DateTime>("ChangedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("SYSUTCDATETIME()");
+
+                    b.Property<string>("ChangedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("ChangedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("FromStatus")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<int>("OrderId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<string>("StockEffect")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<string>("ToStatus")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.HasKey("OrderStatusHistoryId");
+
+                    b.HasIndex("OrderId");
+
+                    b.ToTable("OrderStatusHistory", t =>
+                        {
+                            t.HasTrigger("TR_OrderStatusHistory_AppendOnly");
+                        });
+
+                    b.HasAnnotation("SqlServer:UseSqlOutputClause", false);
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.ReturnDisposition", b =>
+                {
+                    b.Property<long>("ReturnDispositionId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bigint");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<long>("ReturnDispositionId"));
+
+                    b.Property<string>("Action")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<DateTime>("DecidedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("SYSUTCDATETIME()");
+
+                    b.Property<string>("DecidedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("DecidedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("FromDisposition")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<int>("Quantity")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Reason")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<string>("Reference")
+                        .HasMaxLength(100)
+                        .HasColumnType("nvarchar(100)");
+
+                    b.Property<int>("ReturnInspectionId")
+                        .HasColumnType("int");
+
+                    b.Property<int?>("SupplierId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("ToDisposition")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.HasKey("ReturnDispositionId");
+
+                    b.HasIndex("ReturnInspectionId");
+
+                    b.HasIndex("SupplierId");
+
+                    b.ToTable("ReturnDispositions", t =>
+                        {
+                            t.HasTrigger("TR_ReturnDispositions_AppendOnly");
+                        });
+
+                    b.HasAnnotation("SqlServer:UseSqlOutputClause", false);
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.ReturnInspection", b =>
+                {
+                    b.Property<int>("ReturnInspectionId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("ReturnInspectionId"));
+
+                    b.Property<int>("BranchId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Condition")
+                        .IsRequired()
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)");
+
+                    b.Property<DateTime?>("DecidedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("DecidedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("Disposition")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<DateTime>("InspectedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("SYSUTCDATETIME()");
+
+                    b.Property<string>("InspectedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("InspectedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("Notes")
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<int>("ProductId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Quantity")
+                        .HasColumnType("int");
+
+                    b.Property<int>("SalesReturnItemId")
+                        .HasColumnType("int");
+
+                    b.HasKey("ReturnInspectionId");
+
+                    b.HasIndex("BranchId");
+
+                    b.HasIndex("Disposition");
+
+                    b.HasIndex("ProductId");
+
+                    b.HasIndex("SalesReturnItemId");
+
+                    b.ToTable("ReturnInspections", t =>
+                        {
+                            t.HasCheckConstraint("CK_ReturnInspections_Condition", "[Condition] IN ('Resellable','Defective')");
+
+                            t.HasCheckConstraint("CK_ReturnInspections_Disposition", "[Disposition] IN ('AwaitingDecision','Restocked','Quarantined','SupplierReturned','Repaired','WrittenOff')");
+
+                            t.HasCheckConstraint("CK_ReturnInspections_Quantity_Positive", "[Quantity] > 0");
+
+                            t.HasCheckConstraint("CK_ReturnInspections_RestockResellable", "[Disposition] <> 'Restocked' OR [Condition] = 'Resellable'");
+                        });
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.SalesReturn", b =>
+                {
+                    b.Property<int>("SalesReturnId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("SalesReturnId"));
+
+                    b.Property<DateTime?>("CancelledAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("CancelledByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<Guid?>("ClientRequestId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime?>("CompletedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("OrderId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Reason")
+                        .IsRequired()
+                        .HasMaxLength(500)
+                        .HasColumnType("nvarchar(500)");
+
+                    b.Property<DateTime?>("ReceivedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("ReceivedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("ReceivedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<int?>("ReceivingBranchId")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime>("RequestedAt")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("datetime2")
+                        .HasDefaultValueSql("SYSUTCDATETIME()");
+
+                    b.Property<string>("RequestedByName")
+                        .HasMaxLength(256)
+                        .HasColumnType("nvarchar(256)");
+
+                    b.Property<string>("RequestedByUserId")
+                        .HasMaxLength(450)
+                        .HasColumnType("nvarchar(450)");
+
+                    b.Property<string>("ReturnNumber")
+                        .IsRequired()
+                        .ValueGeneratedOnAddOrUpdate()
+                        .HasMaxLength(20)
+                        .HasColumnType("nvarchar(20)")
+                        .HasComputedColumnSql("CONCAT('RET-', RIGHT(CONCAT('000000', [SalesReturnId]), 6))", true);
+
+                    b.Property<string>("ReturnType")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.Property<int>("SellingBranchId")
+                        .HasColumnType("int");
+
+                    b.Property<string>("Status")
+                        .IsRequired()
+                        .HasMaxLength(30)
+                        .HasColumnType("nvarchar(30)");
+
+                    b.HasKey("SalesReturnId");
+
+                    b.HasIndex("ClientRequestId")
+                        .IsUnique()
+                        .HasFilter("[ClientRequestId] IS NOT NULL");
+
+                    b.HasIndex("OrderId");
+
+                    b.HasIndex("ReceivingBranchId");
+
+                    b.HasIndex("SellingBranchId");
+
+                    b.HasIndex("Status");
+
+                    b.ToTable("SalesReturns", t =>
+                        {
+                            t.HasCheckConstraint("CK_SalesReturns_Status", "[Status] IN ('AwaitingReceipt','Received','Inspected','Completed','Cancelled')");
+
+                            t.HasCheckConstraint("CK_SalesReturns_Type", "[ReturnType] IN ('CustomerReturn','DeliveryRejection')");
+                        });
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.SalesReturnItem", b =>
+                {
+                    b.Property<int>("SalesReturnItemId")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int");
+
+                    SqlServerPropertyBuilderExtensions.UseIdentityColumn(b.Property<int>("SalesReturnItemId"));
+
+                    b.Property<DateTime?>("InspectedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<int>("OrderItemId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("ProductId")
+                        .HasColumnType("int");
+
+                    b.Property<int>("Quantity")
+                        .HasColumnType("int");
+
+                    b.Property<int>("SalesReturnId")
+                        .HasColumnType("int");
+
+                    b.Property<decimal>("UnitPriceSnapshot")
+                        .HasPrecision(18, 2)
+                        .HasColumnType("decimal(18,2)");
+
+                    b.HasKey("SalesReturnItemId");
+
+                    b.HasIndex("OrderItemId");
+
+                    b.HasIndex("ProductId");
+
+                    b.HasIndex("SalesReturnId", "OrderItemId")
+                        .IsUnique();
+
+                    b.ToTable("SalesReturnItems", t =>
+                        {
+                            t.HasCheckConstraint("CK_SalesReturnItems_Quantity_Positive", "[Quantity] > 0");
+                        });
+                });
+
             modelBuilder.Entity("PrintConnect.domain.Entities.StockMovement", b =>
                 {
                     b.Property<long>("StockMovementId")
@@ -679,6 +1035,108 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
                     b.Navigation("Product");
                 });
 
+            modelBuilder.Entity("PrintConnect.domain.Entities.OrderItemReturnBalance", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.OrderItem", null)
+                        .WithOne()
+                        .HasForeignKey("PrintConnect.domain.Entities.OrderItemReturnBalance", "OrderItemId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.OrderStatusHistory", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.Order", null)
+                        .WithMany()
+                        .HasForeignKey("OrderId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.ReturnDisposition", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.ReturnInspection", null)
+                        .WithMany()
+                        .HasForeignKey("ReturnInspectionId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.Entities.Supplier", null)
+                        .WithMany()
+                        .HasForeignKey("SupplierId")
+                        .OnDelete(DeleteBehavior.Restrict);
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.ReturnInspection", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("BranchId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.entities.Product", null)
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.Entities.SalesReturnItem", "SalesReturnItem")
+                        .WithMany("Inspections")
+                        .HasForeignKey("SalesReturnItemId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("SalesReturnItem");
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.SalesReturn", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.Order", "Order")
+                        .WithMany()
+                        .HasForeignKey("OrderId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.Entities.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("ReceivingBranchId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
+                    b.HasOne("PrintConnect.domain.Entities.Branch", null)
+                        .WithMany()
+                        .HasForeignKey("SellingBranchId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Order");
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.SalesReturnItem", b =>
+                {
+                    b.HasOne("PrintConnect.domain.Entities.OrderItem", null)
+                        .WithMany()
+                        .HasForeignKey("OrderItemId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.entities.Product", "Product")
+                        .WithMany()
+                        .HasForeignKey("ProductId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("PrintConnect.domain.Entities.SalesReturn", "SalesReturn")
+                        .WithMany("Items")
+                        .HasForeignKey("SalesReturnId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Product");
+
+                    b.Navigation("SalesReturn");
+                });
+
             modelBuilder.Entity("PrintConnect.domain.Entities.StockMovement", b =>
                 {
                     b.HasOne("PrintConnect.domain.Entities.Branch", null)
@@ -741,6 +1199,16 @@ namespace PrintConnect.infrastructure.Migrations.TenantCrmDb
             modelBuilder.Entity("PrintConnect.domain.Entities.Order", b =>
                 {
                     b.Navigation("OrderItems");
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.SalesReturn", b =>
+                {
+                    b.Navigation("Items");
+                });
+
+            modelBuilder.Entity("PrintConnect.domain.Entities.SalesReturnItem", b =>
+                {
+                    b.Navigation("Inspections");
                 });
 
             modelBuilder.Entity("PrintConnect.domain.Entities.StockTransfer", b =>

@@ -38,6 +38,8 @@ namespace PrintConnect.domain.Entities
     public static class StockBuckets
     {
         public const string Available = "Available";
+        public const string PendingInspection = "PendingInspection"; // Phase 8D: received returns, not sellable
+        public const string Quarantine = "Quarantine";               // Phase 8D: defective, not sellable
     }
 
     public static class StockMovementTypes
@@ -48,5 +50,12 @@ namespace PrintConnect.domain.Entities
         public const string StockCreated = "StockCreated";     // first inventory record for a product
         public const string TransferOut = "TransferOut";       // Phase 8C: leaves the source branch
         public const string TransferIn = "TransferIn";         // Phase 8C: arrives at the destination branch
+        public const string CancelRelease = "CancelRelease";   // Phase 8D: unfulfilled order cancelled; verified deduction released
+        public const string ReturnReceived = "ReturnReceived"; // Phase 8D: returned goods arrive (PendingInspection)
+        public const string ReturnRestocked = "ReturnRestocked";     // PendingInspection -> Available (Manager)
+        public const string ReturnQuarantined = "ReturnQuarantined"; // PendingInspection -> Quarantine (Manager)
+        public const string SupplierReturn = "SupplierReturn";       // Quarantine -> out to supplier
+        public const string ReturnRepaired = "ReturnRepaired";       // Quarantine -> Available after repair
+        public const string WriteOff = "WriteOff";                   // Quarantine -> out (scrapped)
     }
 }

@@ -22,6 +22,12 @@ namespace PrintConnect.infrastructure.Data
         public DbSet<BranchInventory> BranchInventories => Set<BranchInventory>();     // Phase 8C
         public DbSet<StockTransfer> StockTransfers => Set<StockTransfer>();           // Phase 8C
         public DbSet<StockTransferItem> StockTransferItems => Set<StockTransferItem>(); // Phase 8C
+        public DbSet<SalesReturn> SalesReturns => Set<SalesReturn>();                       // Phase 8D
+        public DbSet<SalesReturnItem> SalesReturnItems => Set<SalesReturnItem>();           // Phase 8D
+        public DbSet<ReturnInspection> ReturnInspections => Set<ReturnInspection>();        // Phase 8D
+        public DbSet<ReturnDisposition> ReturnDispositions => Set<ReturnDisposition>();     // Phase 8D
+        public DbSet<OrderItemReturnBalance> OrderItemReturnBalances => Set<OrderItemReturnBalance>(); // Phase 8D
+        public DbSet<OrderStatusHistory> OrderStatusHistory => Set<OrderStatusHistory>();   // Phase 8D
 
         protected override void OnModelCreating(ModelBuilder builder)
         {
@@ -222,6 +228,113 @@ namespace PrintConnect.infrastructure.Data
                 entity.HasOne(x => x.StockTransfer).WithMany(x => x.Items).HasForeignKey(x => x.StockTransferId).OnDelete(DeleteBehavior.Restrict);
                 entity.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
                 entity.ToTable(t => t.HasCheckConstraint("CK_StockTransferItems_Quantity_Positive", "[Quantity] > 0"));
+            });
+
+            // ---------- Phase 8D: returns and rejections ----------
+            builder.Entity<SalesReturn>(entity =>
+            {
+                entity.HasKey(x => x.SalesReturnId);
+                entity.Property(x => x.ReturnNumber).HasMaxLength(20)
+                      .HasComputedColumnSql("CONCAT('RET-', RIGHT(CONCAT('000000', [SalesReturnId]), 6))", stored: true);
+                entity.Property(x => x.ReturnType).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.Status).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.Reason).HasMaxLength(500).IsRequired();
+                entity.Property(x => x.RequestedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.RequestedByUserId).HasMaxLength(450);
+                entity.Property(x => x.RequestedByName).HasMaxLength(256);
+                entity.Property(x => x.ReceivedByUserId).HasMaxLength(450);
+                entity.Property(x => x.ReceivedByName).HasMaxLength(256);
+                entity.Property(x => x.CancelledByName).HasMaxLength(256);
+                entity.HasIndex(x => x.ClientRequestId).IsUnique().HasFilter("[ClientRequestId] IS NOT NULL");
+                entity.HasIndex(x => x.OrderId);
+                entity.HasIndex(x => x.Status);
+                entity.HasOne(x => x.Order).WithMany().HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne<Branch>().WithMany().HasForeignKey(x => x.SellingBranchId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne<Branch>().WithMany().HasForeignKey(x => x.ReceivingBranchId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_SalesReturns_Type", "[ReturnType] IN ('CustomerReturn','DeliveryRejection')");
+                    t.HasCheckConstraint("CK_SalesReturns_Status", "[Status] IN ('AwaitingReceipt','Received','Inspected','Completed','Cancelled')");
+                });
+            });
+
+            builder.Entity<SalesReturnItem>(entity =>
+            {
+                entity.HasKey(x => x.SalesReturnItemId);
+                entity.Property(x => x.UnitPriceSnapshot).HasPrecision(18, 2);
+                entity.HasIndex(x => new { x.SalesReturnId, x.OrderItemId }).IsUnique();
+                entity.HasIndex(x => x.OrderItemId);
+                entity.HasOne(x => x.SalesReturn).WithMany(x => x.Items).HasForeignKey(x => x.SalesReturnId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne<OrderItem>().WithMany().HasForeignKey(x => x.OrderItemId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne(x => x.Product).WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasCheckConstraint("CK_SalesReturnItems_Quantity_Positive", "[Quantity] > 0"));
+            });
+
+            builder.Entity<ReturnInspection>(entity =>
+            {
+                entity.HasKey(x => x.ReturnInspectionId);
+                entity.Property(x => x.Condition).HasMaxLength(20).IsRequired();
+                entity.Property(x => x.Disposition).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.Notes).HasMaxLength(500);
+                entity.Property(x => x.InspectedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.InspectedByUserId).HasMaxLength(450);
+                entity.Property(x => x.InspectedByName).HasMaxLength(256);
+                entity.Property(x => x.DecidedByName).HasMaxLength(256);
+                entity.HasIndex(x => x.SalesReturnItemId);
+                entity.HasIndex(x => x.Disposition);
+                entity.HasOne(x => x.SalesReturnItem).WithMany(x => x.Inspections).HasForeignKey(x => x.SalesReturnItemId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne<Branch>().WithMany().HasForeignKey(x => x.BranchId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne<PrintConnect.domain.entities.Product>().WithMany().HasForeignKey(x => x.ProductId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_ReturnInspections_Quantity_Positive", "[Quantity] > 0");
+                    t.HasCheckConstraint("CK_ReturnInspections_Condition", "[Condition] IN ('Resellable','Defective')");
+                    t.HasCheckConstraint("CK_ReturnInspections_Disposition",
+                        "[Disposition] IN ('AwaitingDecision','Restocked','Quarantined','SupplierReturned','Repaired','WrittenOff')");
+                    // Only resellable goods can be restocked straight from inspection.
+                    t.HasCheckConstraint("CK_ReturnInspections_RestockResellable", "[Disposition] <> 'Restocked' OR [Condition] = 'Resellable'");
+                });
+            });
+
+            builder.Entity<ReturnDisposition>(entity =>
+            {
+                entity.HasKey(x => x.ReturnDispositionId);
+                entity.Property(x => x.Action).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.FromDisposition).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.ToDisposition).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.Reason).HasMaxLength(500);
+                entity.Property(x => x.Reference).HasMaxLength(100);
+                entity.Property(x => x.DecidedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.DecidedByUserId).HasMaxLength(450);
+                entity.Property(x => x.DecidedByName).HasMaxLength(256);
+                entity.HasIndex(x => x.ReturnInspectionId);
+                entity.HasOne<ReturnInspection>().WithMany().HasForeignKey(x => x.ReturnInspectionId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne<Supplier>().WithMany().HasForeignKey(x => x.SupplierId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasTrigger("TR_ReturnDispositions_AppendOnly"));
+            });
+
+            builder.Entity<OrderItemReturnBalance>(entity =>
+            {
+                entity.HasKey(x => x.OrderItemId);
+                entity.Property(x => x.OrderItemId).ValueGeneratedNever();
+                entity.HasOne<OrderItem>().WithOne().HasForeignKey<OrderItemReturnBalance>(x => x.OrderItemId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasCheckConstraint("CK_OrderItemReturnBalances_Range",
+                    "[EligibleQuantity] >= 0 AND [ReturnedQuantity] >= 0 AND [ReturnedQuantity] <= [EligibleQuantity]"));
+            });
+
+            builder.Entity<OrderStatusHistory>(entity =>
+            {
+                entity.HasKey(x => x.OrderStatusHistoryId);
+                entity.Property(x => x.FromStatus).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.ToStatus).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.Reason).HasMaxLength(500);
+                entity.Property(x => x.StockEffect).HasMaxLength(500);
+                entity.Property(x => x.ChangedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.ChangedByUserId).HasMaxLength(450);
+                entity.Property(x => x.ChangedByName).HasMaxLength(256);
+                entity.HasIndex(x => x.OrderId);
+                entity.HasOne<Order>().WithMany().HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasTrigger("TR_OrderStatusHistory_AppendOnly"));
             });
         }
     }
