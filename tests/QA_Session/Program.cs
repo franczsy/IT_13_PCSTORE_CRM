@@ -46,7 +46,10 @@ internal static class Program
 internal sealed partial class Qa(string mode) : IAsyncDisposable
 {
     internal const string Server = @"(localdb)\MSSQLLocalDB";
-    internal const string MasterDb = "PCStoreCRM_QA_Master", TenantDb = "PCStoreCRM_QA_Tenant", Tenant2Db = "PCStoreCRM_QA_Tenant2";
+    // Overridable so the same harness can target another isolated QA pair (e.g. PCStoreCRM_CodexQA_*).
+    internal static readonly string MasterDb = Environment.GetEnvironmentVariable("QA_MASTER_DB") ?? "PCStoreCRM_QA_Master";
+    internal static readonly string TenantDb = Environment.GetEnvironmentVariable("QA_TENANT_DB") ?? "PCStoreCRM_QA_Tenant";
+    internal const string Tenant2Db = "PCStoreCRM_QA_Tenant2";
     internal const string Root = @"C:\Users\franc\IT13_TestData\qa_session";
     internal const string ApiDll = @"C:\Users\franc\IT_13_PCSTORE_CRM\Printcconnect.api\bin\Debug\net10.0\Printcconnect.api.dll";
     internal static readonly List<string> UiErrors = new();
@@ -90,6 +93,8 @@ internal sealed partial class Qa(string mode) : IAsyncDisposable
             case "extra": await StartApiAsync(); await ExtraAsync(); break;
             case "leads": await StartApiAsync(); await LeadsAsync(); break;
             case "returnsui": await StartApiAsync(); await ReturnsUiAsync(); break;
+            case "returnsfix": await StartApiAsync(); await ReturnsFixAsync(); break;
+            case "returnsview": await StartApiAsync(); await ReturnsViewAsync(); break;
         }
         if (UiErrors.Count > 0) Record("UI", "No unhandled UI-thread exceptions", 0, UiErrors.Count);
         return rows.Any(r => r.Result == "Failed") ? 1 : 0;

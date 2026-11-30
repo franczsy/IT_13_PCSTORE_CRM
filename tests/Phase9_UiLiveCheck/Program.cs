@@ -219,6 +219,15 @@ internal sealed partial class LiveRun(string apiDll, string dataParent, string s
         Check("Staff UI: Edit and Staff Access disabled, New Customer enabled",
             Btn(customers, "newButton").Enabled && !Btn(customers, "editButton").Enabled && !Btn(customers, "accessButton").Enabled);
 
+        var inquiries = await VisitAsync(dashboard, "Customer Inquiries", "staff_inquiries");
+        var inquiryGrid = Field<DataGridView>(inquiries, "recentGrid");
+        var ratings = inquiryGrid.Rows.Cast<DataGridViewRow>()
+            .Select(row => row.Cells["Rating"].Value?.ToString() ?? "").ToArray();
+        Check("Staff UI: rated and unrated feedback load together",
+            ratings.Length == 3 && ratings.Count(rating => rating.Length == 0) == 1 &&
+            ratings.Count(rating => rating.Count(star => star == '\u2605') == 4) == 1 &&
+            ratings.Count(rating => rating.Count(star => star == '\u2605') == 5) == 1);
+
         var leads = await VisitAsync(dashboard, "Leads & Follow-ups", "staff_leads");
         var leadGrid = Field<DataGridView>(leads, "leadGrid");
         var followGrid = Field<DataGridView>(leads, "followUpGrid");

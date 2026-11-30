@@ -37,8 +37,14 @@ public sealed class ReturnsForm : Form
     private readonly Button cancelReturnButton = CrmTheme.Button("Cancel Return");
     private readonly Button refreshButton = CrmTheme.Button("↻  Refresh");
 
+    // Why Return Items / Reject Delivery are (un)available for the selected order.
+    private readonly Label orderHint = new() { AutoSize = true, UseMnemonic = false, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 9.5f), Padding = new Padding(0, 6, 0, 0), Text = "Select an order to see which actions are available." };
+
     private JsonElement? currentOrder;
     private JsonElement[] returns = Array.Empty<JsonElement>();
+    private int? highlightReturnId;          // the return the user just created or changed
+    private bool busy;                        // one request at a time: a double-click cannot submit twice
+    private bool suppressFilterEvent;
     private Guid? pendingKey;
     private string? pendingSignature;
     private string Prefix => $"tenant/{ApiClient.CompanyId}/";
@@ -80,6 +86,7 @@ public sealed class ReturnsForm : Form
         var orderActions = Toolbar(deliverButton, dispatchButton, cancelOrderButton, returnButton, rejectButton);
         AddAbove(c2.Card, orderSummary);
         AddBelow(c2.Card, orderActions);
+        AddBelow(c2.Card, orderHint);          // docks just above the action buttons
 
         // 3. Returns history
         var c3 = GridCard(this, "3. Returns & rejections");
@@ -101,6 +108,7 @@ public sealed class ReturnsForm : Form
         var cards = new[] { c1.Card, c2.Card, c3.Card, c4.Card };
         foreach (var card in cards) card.Margin = new Padding(S(6));
         WrapSummary(c2.Card, orderSummary);
+        WrapSummary(c2.Card, orderHint);
         WrapSummary(c4.Card, returnSummary);
         ConfigureGrid(orderGrid, "Order #", "Customer", "Branch", "Status", "Total (PHP)", "Date");
         ConfigureGrid(lineGrid, "Line", "Product", "Sold", "Deducted", "Claimed", "Eligible", "Unit price");
@@ -129,7 +137,8 @@ public sealed class ReturnsForm : Form
                     grid.Controls.Add(cards[i], wide ? i / 2 : 0, wide ? i % 2 : i);
                 grid.ResumeLayout();
             }
-            int minHeight = S(wide ? 740 : 1360);
+            // Room for the order card's explanation + wrapped buttons without squeezing the order lines table.
+            int minHeight = S(wide ? 900 : 1440);
             grid.Height = Math.Max(viewport.ClientSize.Height, minHeight);
             if (grid.Height > viewport.ClientSize.Height)
                 grid.Padding = new Padding(0, 0, SystemInformation.VerticalScrollBarWidth, 0);
@@ -146,6 +155,14 @@ public sealed class ReturnsForm : Form
         StatusPills(orderGrid, "Status", OrderColor);
         StatusPills(returnGrid, "Status", ReturnColor);
         StatusPills(detailGrid, "Disposition", DispositionColor);
+        // Highlight the return just created or changed (bold, tinted) so it is easy to find in the history.
+        returnGrid.CellFormatting += (_, e) =>
+        {
+            if (e.RowIndex < 0 || highlightReturnId is not int h || e.CellStyle is null) return;
+            if (returnGrid.Rows[e.RowIndex].Cells["ID"].Value?.ToString() != h.ToString()) return;
+            e.CellStyle.Font = new Font(returnGrid.Font, FontStyle.Bold);
+            e.CellStyle.BackColor = CrmTheme.Tint;
+        };
 
         // Role hints (the API enforces the real rules).
         cancelOrderButton.Enabled = IsManagerOrAdmin;
@@ -157,17 +174,17 @@ public sealed class ReturnsForm : Form
         orderGrid.SelectionChanged += async (_, _) => await LoadOrderAsync();
         returnGrid.SelectionChanged += (_, _) => ShowReturnDetail();
         detailGrid.CurrentCellChanged += (_, _) => UpdateReturnButtons();
-        statusFilter.SelectedIndexChanged += async (_, _) => await LoadReturnsAsync();
+        statusFilter.SelectedIndexChanged += async (_, _) => { if (!suppressFilterEvent) await LoadReturnsAsync(); };
         refreshButton.Click += async (_, _) => await LoadReturnsAsync();
-        deliverButton.Click += async (_, _) => await OrderActionAsync("deliver", "Mark this order as delivered / handed over to the customer?");
-        dispatchButton.Click += async (_, _) => await OrderActionAsync("dispatch", "Mark this order as out for delivery?");
-        cancelOrderButton.Click += async (_, _) => await CancelOrderAsync();
-        returnButton.Click += async (_, _) => await CreateReturnAsync(rejection: false);
-        rejectButton.Click += async (_, _) => await CreateReturnAsync(rejection: true);
-        receiveButton.Click += async (_, _) => await ReceiveAsync();
-        inspectButton.Click += async (_, _) => await InspectAsync();
-        decideButton.Click += async (_, _) => await DecideAsync();
-        cancelReturnButton.Click += async (_, _) => await CancelReturnAsync();
+        deliverButton.Click += async (_, _) => await RunAsync(() => OrderActionAsync("deliver", "Mark this order as delivered / handed over to the customer?"));
+        dispatchButton.Click += async (_, _) => await RunAsync(() => OrderActionAsync("dispatch", "Mark this order as out for delivery?"));
+        cancelOrderButton.Click += async (_, _) => await RunAsync(CancelOrderAsync);
+        returnButton.Click += async (_, _) => await RunAsync(() => CreateReturnAsync(rejection: false));
+        rejectButton.Click += async (_, _) => await RunAsync(() => CreateReturnAsync(rejection: true));
+        receiveButton.Click += async (_, _) => await RunAsync(ReceiveAsync);
+        inspectButton.Click += async (_, _) => await RunAsync(InspectAsync);
+        decideButton.Click += async (_, _) => await RunAsync(DecideAsync);
+        cancelReturnButton.Click += async (_, _) => await RunAsync(CancelReturnAsync);
         Shown += async (_, _) => { UpdateOrderButtons(); UpdateReturnButtons(); await SearchOrdersAsync(); await LoadReturnsAsync(); };
     }
 
@@ -223,6 +240,21 @@ public sealed class ReturnsForm : Form
     {
         card.SizeChanged += (_, _) =>
             summary.MaximumSize = new Size(Math.Max(1, card.ClientSize.Width - card.Padding.Horizontal), 0);
+    }
+
+    // Runs one action at a time. All action buttons stay disabled until the server has answered, so a double-click
+    // or impatient second click cannot send the same request twice (the API's idempotency keys are the backstop).
+    private async Task RunAsync(Func<Task> action)
+    {
+        if (busy) return;
+        busy = true;
+        UpdateOrderButtons(); UpdateReturnButtons();
+        try { await action(); }
+        finally
+        {
+            busy = false;
+            if (!IsDisposed) { UpdateOrderButtons(); UpdateReturnButtons(); }
+        }
     }
 
     private void Info(string text, bool error = false)
@@ -292,7 +324,12 @@ public sealed class ReturnsForm : Form
         orderId ??= SelectedOrderId();
         currentOrder = null;
         UpdateOrderButtons();
-        if (orderId is null) { lineGrid.DataSource = null; orderSummary.Text = "Select an order above."; return; }
+        if (orderId is null)
+        {
+            lineGrid.DataSource = null; orderSummary.Text = "Select an order above.";
+            SetHint("Select an order to see which actions are available.", false);
+            return;
+        }
         try
         {
             using var resp = await ApiClient.Http.GetAsync(Prefix + $"orders/{orderId}/returnable");
@@ -316,14 +353,27 @@ public sealed class ReturnsForm : Form
             SetState(lineState, null);
             var hist = o.GetProperty("history").EnumerateArray().Select(h => $"{Str(h, "fromStatus")} → {Str(h, "toStatus")} by {Str(h, "changedByName")}").ToList();
             if (hist.Count > 0) orderSummary.Text += "\nHistory: " + string.Join("; ", hist.TakeLast(3));
+
+            // Explain why Return Items / Reject Delivery are (un)available, using the ledger-based line totals.
+            var lines = o.GetProperty("lines").EnumerateArray().ToList();
+            int deducted = lines.Sum(l => Int(l, "deductedQuantity")), eligible = lines.Sum(l => Int(l, "eligibleToReturn")),
+                claimed = lines.Sum(l => Int(l, "claimedForReturn"));
+            var (retBlock, rejBlock) = ReturnGuidance.OrderBlockers(Str(o, "status"), deducted, eligible, claimed);
+            SetHint(ReturnGuidance.OrderHint(Str(o, "status"), deducted, eligible, claimed), retBlock is not null && rejBlock is not null);
         }
         catch (Exception ex) { Info("⚠  " + ex.Message, true); }
         UpdateOrderButtons();
     }
 
+    private void SetHint(string text, bool blocked)
+    {
+        orderHint.Text = text;
+        orderHint.ForeColor = blocked ? CrmTheme.Warning : CrmTheme.Muted;
+    }
+
     private void UpdateOrderButtons()
     {
-        bool Flag(string n) => currentOrder is JsonElement o && Bool(o, n);
+        bool Flag(string n) => !busy && currentOrder is JsonElement o && Bool(o, n);
         deliverButton.Enabled = Flag("canDeliver");
         dispatchButton.Enabled = Flag("canDispatch");
         cancelOrderButton.Enabled = Flag("canCancel") && IsManagerOrAdmin;
@@ -394,7 +444,7 @@ public sealed class ReturnsForm : Form
         {
             var r = await SendAsync(HttpMethod.Post, Prefix + "returns", payload);
             pendingKey = null; pendingSignature = null;   // definitive server answer
-            await AfterActionAsync(r, orderId);
+            await AfterActionAsync(r, orderId, CreatedReturnId(r));
         }
         catch (Exception ex) { Info("Could not submit (retrying the same request is safe): " + ex.Message, true); }
     }
@@ -406,7 +456,20 @@ public sealed class ReturnsForm : Form
         return pendingKey.Value;
     }
 
-    private async Task AfterActionAsync(ApiResult r, int? orderId = null)
+    // salesReturnId of a create-return response (also for an idempotent duplicate, which points at the original).
+    private static int? CreatedReturnId(ApiResult r)
+    {
+        if (!r.Ok) return null;
+        try
+        {
+            using var doc = JsonDocument.Parse(r.Body);
+            return doc.RootElement.TryGetProperty("data", out var d) && d.ValueKind == JsonValueKind.Object &&
+                   d.TryGetProperty("salesReturnId", out var id) && id.TryGetInt32(out var v) ? v : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
+    private async Task AfterActionAsync(ApiResult r, int? orderId = null, int? focusReturnId = null)
     {
         if (!r.Ok)
         {
@@ -414,13 +477,34 @@ public sealed class ReturnsForm : Form
             MessageBox.Show(this, r.Message, r.Status == 409 ? "Not possible" : "Request failed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
         else Info("✓  " + r.Message);
-        var keepReturn = SelectedReturnId();
+        var keepReturn = (r.Ok ? focusReturnId : null) ?? SelectedReturnId();
+        if (r.Ok && focusReturnId is int f) highlightReturnId = f;
         await SearchOrdersAsync();
         if (orderId is int id) SelectOrder(id);
         await LoadOrderAsync(orderId);
         await LoadReturnsAsync(keepReturn);
-        if (r.Ok) Info("✓  " + r.Message);
+
+        string? filterNote = null;
+        if (r.Ok && focusReturnId is int focus && SelectedReturnId() != focus && statusFilter.SelectedIndex > 0)
+        {
+            // The status filter hides the record the user just worked on: show everything and say why.
+            var filter = statusFilter.SelectedItem!.ToString()!;
+            suppressFilterEvent = true;
+            statusFilter.SelectedIndex = 0;
+            suppressFilterEvent = false;
+            await LoadReturnsAsync(focus);
+            if (SelectedReturn() is JsonElement shown)
+                filterNote = ReturnGuidance.FilterNote(Str(shown, "returnNumber"), Str(shown, "status"), filter);
+        }
+        if (!r.Ok) return;
+        var next = focusReturnId is int fr && SelectedReturnId() == fr && SelectedReturn() is JsonElement sel ? NextStepFor(sel) : "";
+        Info("✓  " + r.Message + (next.Length > 0 ? "\n" + next : "") + (filterNote is null ? "" : "\n" + filterNote));
     }
+
+    private static string NextStepFor(JsonElement r) =>
+        ReturnGuidance.NextStep(Str(r, "status"), Str(r, "returnType"),
+            r.GetProperty("items").EnumerateArray().SelectMany(i => i.GetProperty("inspections").EnumerateArray())
+                .Select(x => (Str(x, "condition"), Str(x, "disposition"))), IsManagerOrAdmin);
 
     private void SelectOrder(int id)
     {
@@ -456,10 +540,17 @@ public sealed class ReturnsForm : Form
                     Local(Str(r, "requestedAt")), Str(r, "requestedByName"));
             returnGrid.DataSource = table;
             if (returnGrid.Columns.Contains("ID")) returnGrid.Columns["ID"]!.Visible = false;
-            SetState(returnState, returns.Length == 0 ? "No returns yet." : null);
+            SetState(returnState, returns.Length > 0 ? null : status.Length > 0
+                ? $"No returns with status {status}.\nChoose 'All statuses' to see the others."
+                : "No returns yet.");
             if (keep is int k)
                 foreach (DataGridViewRow row in returnGrid.Rows)
-                    if (row.Cells["ID"].Value?.ToString() == k.ToString()) { returnGrid.CurrentCell = row.Cells["Return #"]; break; }
+                    if (row.Cells["ID"].Value?.ToString() == k.ToString())
+                    {
+                        returnGrid.CurrentCell = row.Cells["Return #"];
+                        if (!row.Displayed && row.Index >= 0) returnGrid.FirstDisplayedScrollingRowIndex = row.Index;
+                        break;
+                    }
         }
         catch (Exception ex) { SetState(returnState, "Returns could not be loaded.\n" + ex.Message, true); }
         ShowReturnDetail();
@@ -477,7 +568,9 @@ public sealed class ReturnsForm : Form
         var status = Str(r, "status");
         returnSummary.Text = $"{Str(r, "returnNumber")}  •  order #{Int(r, "orderId")}  •  {Str(r, "status")}  •  reason: {Str(r, "reason")}\n" +
             (status == "AwaitingReceipt" ? "Goods not physically received yet: no stock has changed." :
-             $"Received at {Str(r, "receivingBranchCode")} by {Str(r, "receivedByName")} on {Local(Str(r, "receivedAt"))}.");
+             status == "Cancelled" ? "Withdrawn before receipt." :
+             $"Received at {Str(r, "receivingBranchCode")} by {Str(r, "receivedByName")} on {Local(Str(r, "receivedAt"))}.") +
+            (NextStepFor(r) is { Length: > 0 } next ? "\n➜ " + next : "");
         foreach (var item in r.GetProperty("items").EnumerateArray())
         {
             var product = $"{Str(item, "productCode")} — {Str(item, "productName")}";
@@ -504,10 +597,10 @@ public sealed class ReturnsForm : Form
     private void UpdateReturnButtons()
     {
         var r = SelectedReturn();
-        var status = r is JsonElement e ? Str(e, "status") : "";
+        var status = busy ? "" : r is JsonElement e ? Str(e, "status") : "";
         receiveButton.Enabled = status == "AwaitingReceipt";
         inspectButton.Enabled = status == "Received";
-        decideButton.Enabled = IsManagerOrAdmin && SelectedInspectionId() is not null &&
+        decideButton.Enabled = !busy && IsManagerOrAdmin && SelectedInspectionId() is not null &&
             SelectedDisposition() is "AwaitingDecision" or "Quarantined";
         cancelReturnButton.Enabled = IsManagerOrAdmin && status == "AwaitingReceipt" && r is JsonElement x && Str(x, "returnType") == "CustomerReturn";
     }
@@ -526,7 +619,7 @@ public sealed class ReturnsForm : Form
         if (!ShowEditor(this, $"Receive {Str(r, "returnNumber")}", () => combo.SelectedItem is null ? "Choose the receiving branch." : null,
                 ("Physically received at", combo), ("Note", note))) return;
         var result = await SendAsync(HttpMethod.Post, Prefix + $"returns/{Int(r, "salesReturnId")}/receive", new { receivingBranchId = ((Choice)combo.SelectedItem!).Id });
-        await AfterActionAsync(result, Int(r, "orderId"));
+        await AfterActionAsync(result, Int(r, "orderId"), Int(r, "salesReturnId"));
     }
 
     private async Task InspectAsync()
@@ -558,7 +651,7 @@ public sealed class ReturnsForm : Form
             }).ToArray()
         };
         var result = await SendAsync(HttpMethod.Post, Prefix + $"returns/{Int(r, "salesReturnId")}/inspect", payload);
-        await AfterActionAsync(result, Int(r, "orderId"));
+        await AfterActionAsync(result, Int(r, "orderId"), Int(r, "salesReturnId"));
     }
 
     private async Task DecideAsync()
@@ -601,7 +694,7 @@ public sealed class ReturnsForm : Form
         var supplierId = supplier.SelectedItem is Choice sc && sc.Id > 0 ? sc.Id : (int?)null;
         var result = await SendAsync(HttpMethod.Post, Prefix + $"return-inspections/{inspectionId}/decide",
             new { action, reason = reason.Text.Trim(), supplierId, reference = reference.Text.Trim() });
-        await AfterActionAsync(result, Int(r, "orderId"));
+        await AfterActionAsync(result, Int(r, "orderId"), Int(r, "salesReturnId"));
     }
 
     private async Task CancelReturnAsync()
@@ -610,6 +703,6 @@ public sealed class ReturnsForm : Form
         var reason = new TextBox { MaxLength = 500, PlaceholderText = "Why is the return request withdrawn?" };
         if (!ShowEditor(this, $"Cancel {Str(r, "returnNumber")}", () => reason.Text.Trim().Length == 0 ? "A reason is required." : null, ("Reason", reason))) return;
         var result = await SendAsync(HttpMethod.Post, Prefix + $"returns/{Int(r, "salesReturnId")}/cancel", new { reason = reason.Text.Trim() });
-        await AfterActionAsync(result, Int(r, "orderId"));
+        await AfterActionAsync(result, Int(r, "orderId"), Int(r, "salesReturnId"));
     }
 }

@@ -356,7 +356,8 @@ namespace PrintConnect.WinForms
                 using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
                 recentRows = doc.RootElement.EnumerateArray().Select(x => new InquiryRow(
                     Int(x, "inquiryId"), Str(x, "customerName"), Str(x, "subject"), Str(x, "type"),
-                    StarRating.Stars(x.TryGetProperty("rating", out var r) && r.TryGetInt32(out var stars) ? stars : null), Str(x, "status"),
+                    StarRating.Stars(x.TryGetProperty("rating", out var r) && r.ValueKind == JsonValueKind.Number &&
+                        r.TryGetInt32(out var stars) ? stars : null), Str(x, "status"),
                     DateTime.TryParse(Str(x, "createdAt"), out var d) ? d : DateTime.MinValue,
                     Str(x, "emailAddress"), Str(x, "message"))).ToList();
                 recentLoaded = true;
@@ -376,6 +377,7 @@ namespace PrintConnect.WinForms
 
         private void ShowRecent()
         {
+            if (!recentLoaded) return;
             var f = recentSearch.Text.Trim();
             var type = typeFilter != null && typeFilter.SelectedIndex > 0 ? typeFilter.SelectedItem?.ToString() : null;
             var status = statusFilter != null && statusFilter.SelectedIndex > 0 ? statusFilter.SelectedItem?.ToString() : null;
@@ -389,7 +391,6 @@ namespace PrintConnect.WinForms
             recentGrid.DataSource = shown;
             int open = recentRows.Count(r => r.Status.Equals("Open", StringComparison.OrdinalIgnoreCase));
             recentCount.Text = $"Showing {shown.Count:N0} of {recentRows.Count:N0} records  •  {open:N0} open in total";
-            if (!recentLoaded) return;
             if (recentRows.Count == 0) SetRecentState("No inquiries or feedback yet.\nSubmitted inquiries will appear here.");
             else if (shown.Count == 0) SetRecentState("No inquiries match the current search and filters.\nPress Reset Filters to show all records.");
             else SetRecentState(null);

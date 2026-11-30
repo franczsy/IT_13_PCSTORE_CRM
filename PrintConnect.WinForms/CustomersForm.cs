@@ -92,6 +92,11 @@ public sealed class CustomersForm : Form
         editButton.Click += async (_, _) => { if (SelectedCustomer() is { } c) await EditCustomerAsync(c); else status.Text = "Select a customer first."; };
         accessButton.Click += async (_, _) => { if (SelectedCustomer() is { } c) await ManageAccessAsync(c); else status.Text = "Select a customer first."; };
         toolbar.Controls.Add(actions, 1, 0);
+        toolbar.Resize += (_, _) =>
+        {
+            int actionsWidth = actions.GetPreferredSize(Size.Empty).Width + S(8);
+            toolbar.ColumnStyles[0].Width = Math.Max(S(160), Math.Min(S(400), toolbar.ClientSize.Width - actionsWidth));
+        };
 
         StyleGrid();
         var gridHost = new Panel { Dock = DockStyle.Fill, BackColor = CrmTheme.Panel };

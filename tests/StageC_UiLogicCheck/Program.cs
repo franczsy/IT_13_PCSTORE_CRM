@@ -121,6 +121,7 @@ internal static class Program
         StockAdjustmentChecks();
         PlatformNavigationChecks();
         Phase10Checks.Run(Check);
+        ReturnsGuidanceChecks.Run(Check);
 
         foreach (var (ok, name, detail) in Results)
             Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  {name}{(ok || detail.Length == 0 ? "" : "  -> " + detail)}");
