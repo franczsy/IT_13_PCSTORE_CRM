@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
@@ -67,6 +67,12 @@ public sealed class ReportsForm : Form
         ["quantityOnHand"] = "Qty on Hand", ["reorderLevel"] = "Reorder Level", ["status"] = "Status",
         ["complaintId"] = "Complaint #", ["customerName"] = "Customer", ["subject"] = "Subject", ["createdAt"] = "Date Filed",
         ["orderId"] = "Order #", ["customerId"] = "Customer #", ["orderDate"] = "Order Date", ["totalAmount"] = "Total (PHP)",
+        // Phase 9: staff performance
+        ["staffName"] = "Team Member", ["role"] = "Role", ["ordersRecorded"] = "Orders", ["salesValue"] = "Sales (PHP)",
+        ["ordersCancelledOrRejected"] = "Cancelled / Rejected", ["customersRegistered"] = "Customers Registered",
+        ["leadsAssigned"] = "Leads", ["leadsOpen"] = "Open Leads", ["leadsWon"] = "Won", ["leadsLost"] = "Lost",
+        ["followUpsOpen"] = "Open Follow-ups", ["followUpsOverdue"] = "Overdue", ["followUpsCompleted"] = "Follow-ups Done",
+        ["returnsHandled"] = "Returns Handled",
     };
 
     public ReportsForm()
@@ -82,19 +88,14 @@ public sealed class ReportsForm : Form
         reportType.ItemHeight = S(34);
         reportType.Width = S(190);
         refresh.Text = "↻  Refresh";
-        refresh.FlatStyle = FlatStyle.Flat;
-        refresh.FlatAppearance.BorderSize = 0;
-        refresh.BackColor = CrmTheme.Accent;
-        refresh.ForeColor = Color.White;
-        refresh.FlatAppearance.MouseOverBackColor = Color.FromArgb(59, 158, 255);
-        refresh.FlatAppearance.MouseDownBackColor = Color.FromArgb(14, 110, 215);
-        refresh.Font = new Font("Segoe UI", 10, FontStyle.Bold);
+        CrmTheme.StyleButton(refresh, CrmTheme.ButtonKind.Primary);
         refresh.Size = new Size(S(130), S(40));
-        refresh.Cursor = Cursors.Hand;
         status.ForeColor = CrmTheme.Muted;
         overview.ForeColor = CrmTheme.Text;
         overview.BackColor = CrmTheme.Panel;
         reportType.Items.AddRange(new object[] { "Inventory", "Complaints", "Sales" });
+        // Phase 9: Admin oversight of staff performance (recorded activity only). Managers see the other reports.
+        if (Phase8Ui.IsAdmin) reportType.Items.Add("Staff Performance");
         reportType.SelectedIndex = 0;
 
         board = BuildBoard();
@@ -134,7 +135,7 @@ public sealed class ReportsForm : Form
         header.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         header.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         var titles = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty };
-        titles.Controls.Add(new Label { Text = "Reports & Analytics", AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 22, FontStyle.Bold), Location = new Point(0, 0) });
+        titles.Controls.Add(new Label { Text = "Reports & Analytics", UseMnemonic = false, AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 22, FontStyle.Bold), Location = new Point(0, 0) });
         titles.Controls.Add(new Label { Text = "KPI cards and Inventory Stock show current totals. The date filter applies to the other charts and the report table.", AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 10), Location = new Point(S(3), S(46)) });
         var right = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Anchor = AnchorStyles.Right | AnchorStyles.Top, Margin = new Padding(0, S(4), 0, 0) };
         refresh.Margin = Padding.Empty;
@@ -150,7 +151,7 @@ public sealed class ReportsForm : Form
             ("CUSTOMERS", "customers", CrmTheme.Secondary), ("ORDERS", "orders", CrmTheme.Accent),
             ("ACTIVE PRODUCTS", "activeProducts", CrmTheme.Violet), ("PAID SALES (PHP)", "paidSales", CrmTheme.Success),
             ("LOW STOCK", "lowStock", CrmTheme.Warning), ("OUT OF STOCK", "outOfStock", CrmTheme.Danger),
-            ("COMPLAINTS", "complaints", Color.FromArgb(244, 114, 182)), ("OPEN COMPLAINTS", "openComplaints", CrmTheme.Warning),
+            ("COMPLAINTS", "complaints", CrmTheme.Danger), ("OPEN COMPLAINTS", "openComplaints", CrmTheme.Warning),
         };
         foreach (var (caption, key, accent) in defs) kpiCards.Add(KpiCard(caption, key, accent));
         layout.Resize += (_, _) => LayoutKpis(layout);
@@ -162,7 +163,7 @@ public sealed class ReportsForm : Form
         charts.Controls.Add(ChartTile("SALES TREND  •  PAID ORDERS", salesChart, CrmTheme.Secondary, true, false), 0, 0);
         charts.Controls.Add(ChartTile("ORDER STATUS", orderChart, CrmTheme.Success, false, false), 1, 0);
         charts.Controls.Add(ChartTile("INVENTORY STOCK  •  CURRENT", stockChart, CrmTheme.Warning, false, false), 2, 0);
-        charts.Controls.Add(ChartTile("COMPLAINTS BY STATUS", complaintChart, Color.FromArgb(244, 114, 182), false, true), 3, 0);
+        charts.Controls.Add(ChartTile("COMPLAINTS BY STATUS", complaintChart, CrmTheme.Danger, false, true), 3, 0);
 
         // Filters: date range (charts + table) and table status, applied with the Apply button.
         reportFilters.Padding = new Padding(0, S(10), 0, 0);
@@ -358,7 +359,7 @@ public sealed class ReportsForm : Form
                 $"Low stock: {item.GetProperty("lowStock")}    Out of stock: {item.GetProperty("outOfStock")}    Complaints: {item.GetProperty("complaints")}    Open complaints: {item.GetProperty("openComplaints")}";
             UpdateKpis(item);
 
-            string report = reportType.SelectedItem?.ToString()?.ToLowerInvariant() ?? "inventory";
+            string report = reportType.SelectedItem?.ToString()?.ToLowerInvariant().Replace(' ', '-') ?? "inventory";
             using var response = await ApiClient.Http.GetAsync(prefix + report);
             response.EnsureSuccessStatusCode();
             using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
@@ -461,7 +462,7 @@ public sealed class ReportsForm : Form
             c.SortMode = DataGridViewColumnSortMode.NotSortable;
             if (Headers.TryGetValue(c.Name, out var header)) c.HeaderText = header;
             var key = c.Name.ToLowerInvariant();
-            bool numeric = key is "quantityonhand" or "reorderlevel" or "totalamount";
+            bool numeric = key is "quantityonhand" or "reorderlevel" or "totalamount" or "salesvalue";
             bool id = key is "productid" or "complaintid" or "orderid" or "customerid";
             var align = numeric ? DataGridViewContentAlignment.MiddleRight : id ? DataGridViewContentAlignment.MiddleCenter : DataGridViewContentAlignment.MiddleLeft;
             c.DefaultCellStyle.Alignment = align;
@@ -470,9 +471,15 @@ public sealed class ReportsForm : Form
             {
                 "productname" or "subject" => (30f, S(180)),
                 "customername" or "productcode" => (18f, S(120)),
+                "status" when currentReport == "staff-performance" => (9f, S(96)),
+                "role" when currentReport == "staff-performance" => (8f, S(84)),
                 "status" => (14f, S(140)),
                 "createdat" or "orderdate" => (16f, S(150)),
                 "totalamount" => (13f, S(120)),
+                "staffname" => (16f, S(130)),
+                "salesvalue" => (11f, S(100)),
+                // Phase 9 staff-performance counters: narrow so all 15 columns fit without horizontal scrolling.
+                _ when currentReport == "staff-performance" => (7f, S(54)),
                 _ when numeric => (11f, S(100)),
                 _ when id => (8f, S(80)),
                 _ => (12f, S(90)),
@@ -493,6 +500,7 @@ public sealed class ReportsForm : Form
                 if (DateTime.TryParse(text, out var date)) { e.Value = date.ToString("MMM d, yyyy  h:mm tt"); e.FormattingApplied = true; }
                 break;
             case "totalamount":
+            case "salesvalue":
                 if (decimal.TryParse(text, NumberStyles.Number, CultureInfo.InvariantCulture, out var amount)) { e.Value = "₱" + amount.ToString("N2"); e.FormattingApplied = true; }
                 break;
             case "quantityonhand":

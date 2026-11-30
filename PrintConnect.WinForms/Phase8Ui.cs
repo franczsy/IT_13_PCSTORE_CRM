@@ -24,7 +24,8 @@ internal static class Phase8Ui
         using var resp = await ApiClient.Http.SendAsync(req);
         var body = await resp.Content.ReadAsStringAsync();
         var status = (int)resp.StatusCode;
-        if (status == 403)
+        // Phase 9: keep the API's specific 403 reason (e.g. "customer not assigned to you") when it gives one.
+        if (status == 403 && string.IsNullOrWhiteSpace(ApiMessage(body)))
             body = "{\"message\":\"Your role does not allow this action. Ask a Manager or Admin.\"}";
         return new ApiResult(resp.IsSuccessStatusCode, status, body);
     }
@@ -33,7 +34,7 @@ internal static class Phase8Ui
     {
         using var resp = await ApiClient.Http.GetAsync(url);
         if ((int)resp.StatusCode == 403) throw new UnauthorizedAccessException("Your role does not allow viewing this information.");
-        resp.EnsureSuccessStatusCode();
+        if (!resp.IsSuccessStatusCode) throw new InvalidOperationException(await ApiClient.DescribeFailureAsync(resp));   // Phase 9
         using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
         var list = new System.Collections.Generic.List<JsonElement>();
         foreach (var e in doc.RootElement.EnumerateArray()) list.Add(e.Clone());
@@ -63,8 +64,15 @@ internal static class Phase8Ui
     {
         int S(int v) => CrmTheme.Px(owner, v);
         var header = new Panel { Dock = DockStyle.Top, Height = S(76), BackColor = CrmTheme.Background };
-        header.Controls.Add(new Label { Text = title, AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 22, FontStyle.Bold), Location = new Point(0, 0) });
-        header.Controls.Add(new Label { Text = subtitle, AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 10), Location = new Point(S(3), S(46)) });
+        header.Controls.Add(new Label { Text = title, UseMnemonic = false, AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 22, FontStyle.Bold), Location = new Point(0, 0) });
+        // Phase 10: the subtitle follows the header width and ends with "…" (full text in the tooltip) instead of being cut mid-word.
+        var sub = new Label
+        {
+            Text = subtitle, AutoSize = false, AutoEllipsis = true, UseMnemonic = false, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 10),
+            Location = new Point(S(3), S(46)), Size = new Size(Math.Max(10, header.Width - S(3)), S(24)), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+        };
+        new ToolTip().SetToolTip(sub, subtitle);
+        header.Controls.Add(sub);
         return header;
     }
 
@@ -96,7 +104,7 @@ internal static class Phase8Ui
         host.Controls.Add(bar);
         state.BringToFront();
         var heading = new Panel { Dock = DockStyle.Top, Height = S(36), BackColor = CrmTheme.Panel };
-        heading.Controls.Add(new Label { Text = title, AutoSize = true, ForeColor = CrmTheme.Text, BackColor = Color.Transparent, Font = new Font("Segoe UI", 13, FontStyle.Bold), Location = new Point(0, 0), Name = "title" });
+        heading.Controls.Add(new Label { Text = title, UseMnemonic = false, AutoSize = true, ForeColor = CrmTheme.Text, BackColor = Color.Transparent, Font = new Font("Segoe UI", 13, FontStyle.Bold), Location = new Point(0, 0), Name = "title" });
         card.Controls.Add(host);
         card.Controls.Add(heading);
         return (card, grid, state);
@@ -147,7 +155,7 @@ internal static class Phase8Ui
             ColumnCount = 1, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             Padding = new Padding(S(24), S(18), S(24), S(18)), BackColor = CrmTheme.Panel
         };
-        layout.Controls.Add(new Label { Text = title, AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 15, FontStyle.Bold), Margin = new Padding(0, 0, 0, S(6)) });
+        layout.Controls.Add(new Label { Text = title, UseMnemonic = false, AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 15, FontStyle.Bold), Margin = new Padding(0, 0, 0, S(6)) });
         foreach (var (label, input) in fields)
         {
             layout.Controls.Add(new Label { Text = label.ToUpperInvariant(), AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), Margin = new Padding(0, S(12), 0, S(5)) });

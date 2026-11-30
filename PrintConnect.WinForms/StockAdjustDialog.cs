@@ -31,7 +31,6 @@ internal sealed class StockAdjustDialog : Form
     }
 
     private readonly string prefix;
-    private readonly int? preselectProductId;
     private readonly int? preselectBranchId;
 
     private readonly ComboBox branchCombo = new();
@@ -40,7 +39,7 @@ internal sealed class StockAdjustDialog : Form
     private readonly Label resultCount = Small("");
     private readonly Label branchValue = Value("—");
     private readonly Label currentValue = Value("—");
-    private readonly NumericUpDown newQty = new() { Minimum = 0, Maximum = 100000000, DecimalPlaces = 0 };
+    private readonly NumericUpDown newQty = new() { Minimum = 0, Maximum = 100000000, DecimalPlaces = 2 };
     private readonly Label diffValue = Value("—");
     private readonly NumericUpDown reorder = new() { Minimum = 0, Maximum = 100000000, DecimalPlaces = 2 };
     private readonly Label statusValue = Value("—");
@@ -57,6 +56,8 @@ internal sealed class StockAdjustDialog : Form
     internal Func<int, Task<Dictionary<int, decimal>>> BranchStockLoader;
     private int loadSeq;
     private bool loading;
+    private bool saving;
+    private bool branchLoadFailed;
     private decimal originalReorder;
     private int? selectedProductId;   // the user's choice, kept by ProductId across searches and branch changes
 
@@ -65,7 +66,6 @@ internal sealed class StockAdjustDialog : Form
     public StockAdjustDialog(string prefix, int? productId = null, int? branchId = null)
     {
         this.prefix = prefix;
-        preselectProductId = productId;
         preselectBranchId = branchId;
         selectedProductId = productId;
         BranchStockLoader = LoadBranchStockFromApiAsync;
@@ -134,6 +134,7 @@ internal sealed class StockAdjustDialog : Form
         reorder.ValueChanged += (_, _) => UpdateSummary();
         reason.TextChanged += (_, _) => UpdateSummary();
         saveButton.Click += async (_, _) => await SaveAsync();
+        FormClosing += (_, e) => e.Cancel = saving;
         Shown += async (_, _) => await LoadAsync();
         UpdateSummary();
     }
@@ -181,21 +182,26 @@ internal sealed class StockAdjustDialog : Form
         var seq = ++loadSeq;
         var branch = SelectedBranch;
         StockLoadedForBranchId = null;
-        UpdateSummary();
+        branchLoadFailed = false;
+        HideError();
+        ApplyFilter();
         if (branch is null) return;
         try
         {
             var stock = await BranchStockLoader(branch.BranchId);
-            if (seq != loadSeq) return;              // a newer branch selection is loading
+            if (IsDisposed || seq != loadSeq) return;
             BranchStock.Clear();
-            foreach (var kv in stock) BranchStock[kv.Key] = kv.Value;
+            foreach (var entry in stock) BranchStock[entry.Key] = entry.Value;
             StockLoadedForBranchId = branch.BranchId;
-            HideError();
         }
-        catch (Exception ex) { if (seq == loadSeq) ShowError("Could not load stock for this branch: " + ex.Message); }
+        catch (Exception ex)
+        {
+            if (IsDisposed || seq != loadSeq) return;
+            branchLoadFailed = true;
+            ShowError("Could not load stock for this branch. Reopen Update Stock to retry. " + ex.Message);
+        }
         ApplyFilter();
     }
-
     private async Task<Dictionary<int, decimal>> LoadBranchStockFromApiAsync(int branchId)
     {
         var rows = await GetArray(prefix + $"branches/{branchId}/inventory");   // all rows, including zero quantities
@@ -219,7 +225,8 @@ internal sealed class StockAdjustDialog : Form
         if (match is not null) productCombo.SelectedItem = match;
         else if (term.Length > 0 && items.Length == 1) productCombo.SelectedIndex = 0;
         else productCombo.SelectedIndex = -1;
-        resultCount.Text = StockLoadedForBranchId is null ? "Loading branch stock…"
+        resultCount.Text = branchLoadFailed ? "Branch stock is unavailable."
+            : StockLoadedForBranchId is null ? "Loading branch stock…"
             : items.Length == 0 ? $"No active products match \"{term}\"."
             : $"Showing {items.Length:N0} of {Catalog.Count:N0} active products (zero-stock products included).";
         OnProductChanged();
@@ -258,13 +265,16 @@ internal sealed class StockAdjustDialog : Form
         var status = p is null ? "—" : newQty.Value <= 0 ? "OUT OF STOCK" : newQty.Value <= reorder.Value ? "LOW STOCK" : "IN STOCK";
         statusValue.Text = p is null ? "—" : "●  " + status;
         statusValue.ForeColor = p is null ? CrmTheme.Muted : CrmTheme.StatusColor(status);
-        newQty.Enabled = reorder.Enabled = p is not null;
-        saveButton.Enabled = !loading && p is not null && b is not null && StockLoadedForBranchId == b.BranchId &&
+        branchCombo.Enabled = !saving;
+        search.Enabled = productCombo.Enabled = !saving && StockLoadedForBranchId is not null;
+        newQty.Enabled = reorder.Enabled = reason.Enabled = !saving && p is not null;
+        cancelButton.Enabled = !saving;
+        saveButton.Enabled = !loading && !saving && p is not null && b is not null && StockLoadedForBranchId == b.BranchId &&
                              (diff != 0 || reorder.Value != originalReorder);
     }
 
     // Returns an error message, or null when the adjustment can be saved.
-    internal string? Validate()
+    internal string? ValidateAdjustment()
     {
         if (SelectedBranch is null) return "Choose a branch.";
         if (SelectedProduct is null) return "Choose a product.";
@@ -276,7 +286,8 @@ internal sealed class StockAdjustDialog : Form
 
     private async Task SaveAsync()
     {
-        var problem = Validate();
+        if (saving) return;
+        var problem = ValidateAdjustment();
         if (problem is not null) { ShowError(problem); return; }
         var p = SelectedProduct!; var b = SelectedBranch!;
         var diff = Difference;
@@ -286,7 +297,9 @@ internal sealed class StockAdjustDialog : Form
                       "\nThis is an absolute count: the branch quantity becomes exactly the new value.";
         if (MessageBox.Show(this, confirm, "Confirm stock adjustment", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
 
-        saveButton.Enabled = false;
+        saving = true;
+        HideError();
+        UpdateSummary();
         try
         {
             using var resp = await ApiClient.Http.PutAsJsonAsync(prefix + $"inventory/{p.ProductId}?branchId={b.BranchId}", new
@@ -302,17 +315,23 @@ internal sealed class StockAdjustDialog : Form
                 ResultMessage = diff != 0
                     ? $"Stock for {p.Name} at {b.Code} set to {newQty.Value:0.##} ({(diff > 0 ? "+" : "")}{diff:0.##})."
                     : $"Reorder level for {p.Name} set to {reorder.Value:0.##}.";
+                saving = false;
                 DialogResult = DialogResult.OK;
                 Close();
                 return;
             }
             var msg = Phase8Ui.ApiMessage(body) ?? $"HTTP {(int)resp.StatusCode}";
             if ((int)resp.StatusCode == 403) msg = "Your role does not allow stock adjustments (Manager or Admin required).";
+            if ((int)resp.StatusCode == 409)
+            {
+                populatedFor = null;
+                await OnBranchChangedAsync();
+                if (branchLoadFailed) return;
+            }
             ShowError(msg);
-            if ((int)resp.StatusCode == 409) await OnBranchChangedAsync();   // show the real current figure
         }
         catch (Exception ex) { ShowError("Save failed: " + ex.Message); }
-        finally { UpdateSummary(); }
+        finally { saving = false; if (!IsDisposed) UpdateSummary(); }
     }
 
     private void ShowError(string text) { error.Text = "⚠  " + text; error.Visible = true; }

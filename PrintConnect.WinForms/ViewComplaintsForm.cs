@@ -31,6 +31,7 @@ namespace PrintConnect.WinForms
         }
 
         private TextBox searchBox = new TextBox();
+        private readonly Button reviewButton = new() { Text = "Review complaint", Enabled = false };   // Phase 10
         private Label countLabel = CrmTheme.Label("Loading complaints...");
         private readonly Label stateLabel = CrmTheme.EmptyState("");
         private readonly Dictionary<string, Label> stats = new();
@@ -74,9 +75,9 @@ namespace PrintConnect.WinForms
 
             var card = new RoundedCard { Dock = DockStyle.Fill, Padding = new Padding(S(16), S(14), S(12), S(8)) };
             var toolbar = new TableLayoutPanel { Dock = DockStyle.Top, Height = S(66), ColumnCount = 3, RowCount = 1, BackColor = CrmTheme.Panel, Padding = new Padding(0, 0, 0, S(14)) };
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(360)));
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46));
             toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(190)));
-            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            toolbar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54));
             toolbar.Paint += (_, e) => { using var pen = new Pen(CrmTheme.Border); e.Graphics.DrawLine(pen, 0, toolbar.Height - S(4), toolbar.Width, toolbar.Height - S(4)); };
             searchBox.PlaceholderText = "Search customer, subject or status…";
             searchBox.TextChanged += (_, _) => ApplyFilter();
@@ -86,29 +87,41 @@ namespace PrintConnect.WinForms
             comboBox1.Dock = DockStyle.Top;
             comboBox1.Margin = new Padding(0, 0, S(12), 0);
             toolbar.Controls.Add(comboBox1, 1, 0);
-            button1.Text = "↻  Refresh List";
-            button1.BackColor = CrmTheme.Accent;
-            button1.ForeColor = Color.White;
-            button1.FlatStyle = FlatStyle.Flat;
-            button1.FlatAppearance.BorderSize = 0;
-            button1.FlatAppearance.MouseOverBackColor = Color.FromArgb(59, 158, 255);
-            button1.FlatAppearance.MouseDownBackColor = Color.FromArgb(14, 110, 215);
-            button1.Size = new Size(S(146), S(40));
-            button1.Font = new Font("Segoe UI", 10, FontStyle.Bold);
-            button1.Cursor = Cursors.Hand;
-            button1.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+            button1.Text = "↻  Refresh";
+            CrmTheme.StyleButton(button1, CrmTheme.ButtonKind.Secondary);
+            button1.AutoSize = false;
+            button1.Size = new Size(S(116), S(40));
             button1.Margin = Padding.Empty;
-            toolbar.Controls.Add(button1, 2, 0);
+            // Phase 10: open the selected complaint (also: double-click a row or press Enter).
+            CrmTheme.StyleButton(reviewButton, CrmTheme.ButtonKind.Primary);
+            reviewButton.AutoSize = false;
+            reviewButton.Size = new Size(S(170), S(40));
+            reviewButton.Margin = new Padding(0, 0, S(8), 0);
+            reviewButton.Click += async (_, _) => await ReviewSelectedAsync();
+            var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.RightToLeft, WrapContents = false, BackColor = CrmTheme.Panel, Margin = Padding.Empty };
+            actions.Controls.Add(button1);
+            actions.Controls.Add(reviewButton);
+            toolbar.Controls.Add(actions, 2, 0);
 
             CrmTheme.ModernGrid(dataGridView1);
             dataGridView1.Dock = DockStyle.Fill;
             dataGridView1.DataBindingComplete += (_, _) => TidyColumns();
+            // Phase 10: at narrow widths hide Email, then the ID, before Date Filed would be cut off.
+            CrmTheme.AutoHideColumns(dataGridView1, "EmailAddress", "ComplaintId");
             dataGridView1.CellPainting += (_, e) =>
             {
                 if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && dataGridView1.Columns[e.ColumnIndex].DataPropertyName == "Status")
                     CrmTheme.PaintStatusPill(e, CrmTheme.StatusColor(e.FormattedValue?.ToString()));
             };
             dataGridView1.CellToolTipTextNeeded += ComplaintTooltip;
+            dataGridView1.CellDoubleClick += async (_, e) => { if (e.RowIndex >= 0) await ReviewSelectedAsync(); };
+            dataGridView1.KeyDown += async (_, e) =>
+            {
+                if (e.KeyCode != Keys.Enter || dataGridView1.CurrentRow is null) return;
+                e.Handled = e.SuppressKeyPress = true;   // Enter opens the review instead of moving down a row
+                await ReviewSelectedAsync();
+            };
+            dataGridView1.SelectionChanged += (_, _) => reviewButton.Enabled = SelectedComplaint() is not null;
             var gridHost = new Panel { Dock = DockStyle.Fill, BackColor = CrmTheme.Panel };
             var bar = DarkScrollBar.AttachTo(dataGridView1);
             bar.Width = S(12);
@@ -169,7 +182,8 @@ namespace PrintConnect.WinForms
             Col("Subject", "Subject", 28, 200);
             Col("Status", "Status", 13, 130);
             Col("CreatedAt", "Date Filed", 16, 150);
-            if (dataGridView1.Columns.Contains("Message")) dataGridView1.Columns["Message"]!.Visible = false;   // shown as a tooltip
+            foreach (var hidden in new[] { "Message", "UpdatedAt", "UpdatedByName" })   // shown in the tooltip / review dialog
+                if (dataGridView1.Columns.Contains(hidden)) dataGridView1.Columns[hidden]!.Visible = false;
             if (dataGridView1.Columns.Contains("CreatedAt")) dataGridView1.Columns["CreatedAt"]!.DefaultCellStyle.Format = "MMM d, yyyy  h:mm tt";
             if (dataGridView1.Columns.Contains("CustomerName")) dataGridView1.Columns["CustomerName"]!.DefaultCellStyle.Font = new Font("Segoe UI Semibold", 10);
             if (dataGridView1.Columns.Contains("EmailAddress")) dataGridView1.Columns["EmailAddress"]!.DefaultCellStyle.ForeColor = CrmTheme.Secondary;
@@ -269,6 +283,8 @@ namespace PrintConnect.WinForms
                 x.Status.Contains(filter, StringComparison.OrdinalIgnoreCase))).ToList();
             dataGridView1.DataSource = filtered;
             countLabel.Text = $"Showing {filtered.Count} of {_allInquiries.Count} records";
+            countLabel.ForeColor = CrmTheme.Muted;
+            reviewButton.Enabled = SelectedComplaint() is not null;
             if (!loadedOnce) return;   // keep "—" in the cards until the API has answered
 
             SetStat("total", _allInquiries.Count);
@@ -297,6 +313,73 @@ namespace PrintConnect.WinForms
             public DateTime CreatedAt { get; set; }
             // Display-only: read from the existing API response, shown as a tooltip.
             public string Message { get; set; } = string.Empty;
+            // Phase 10: last review change (for display and to refuse overwriting someone else's edit).
+            public DateTime? UpdatedAt { get; set; }
+            public string? UpdatedByName { get; set; }
+
+            internal InquiryData Clone() => (InquiryData)MemberwiseClone();
+        }
+
+        // ---------------- Phase 10: review / edit ----------------
+
+        private InquiryData? SelectedComplaint() => dataGridView1.CurrentRow?.DataBoundItem as InquiryData;
+
+        private async System.Threading.Tasks.Task ReviewSelectedAsync()
+        {
+            if (SelectedComplaint() is not InquiryData row) { countLabel.Text = "Select a complaint to review."; return; }
+            // Open the latest version from the API (the list may be a few minutes old).
+            var latest = row.Clone();
+            try
+            {
+                using var response = await client.GetAsync($"tenant/{ApiClient.CompanyId}/complaints/{row.ComplaintId}");
+                if ((int)response.StatusCode == 404)
+                {
+                    ShowFeedback("That complaint no longer exists. The list has been refreshed.", true);
+                    await LoadData();
+                    return;
+                }
+                if (response.IsSuccessStatusCode)
+                    latest = JsonSerializer.Deserialize<InquiryData>(await response.Content.ReadAsStringAsync(),
+                        new JsonSerializerOptions { PropertyNameCaseInsensitive = true }) ?? latest;
+                else ShowFeedback("Showing the last loaded copy: " + await ApiClient.DescribeFailureAsync(response), true);
+            }
+            catch (Exception ex) { ShowFeedback("Showing the last loaded copy: " + ApiClient.Describe(ex), true); }
+
+            using var dialog = new ComplaintReviewDialog(latest, Phase8Ui.IsManagerOrAdmin);
+            dialog.ShowDialog(this);
+            // Apply whatever reached the server (also after a partial save), keeping selection and filters.
+            if (dialog.Saved is InquiryData saved) ApplySaved(saved, dialog.DialogResult == DialogResult.OK);
+        }
+
+        // Updates the row in place and refreshes the summary counts without losing selection, scroll or filters.
+        internal void ApplySaved(InquiryData saved, bool complete)
+        {
+            int index = _allInquiries.FindIndex(x => x.ComplaintId == saved.ComplaintId);
+            if (index >= 0) _allInquiries[index] = saved; else _allInquiries.Insert(0, saved);
+            int firstRow = dataGridView1.FirstDisplayedScrollingRowIndex;
+            int currentIndex = dataGridView1.CurrentRow?.Index ?? 0;
+            ApplyFilter();
+            bool visible = false;
+            foreach (DataGridViewRow r in dataGridView1.Rows)
+                if (r.DataBoundItem is InquiryData d && d.ComplaintId == saved.ComplaintId)
+                {
+                    dataGridView1.CurrentCell = r.Cells.Cast<DataGridViewCell>().First(c => c.Visible);
+                    visible = true;
+                    break;
+                }
+            if (!visible && dataGridView1.RowCount > 0)
+                dataGridView1.CurrentCell = dataGridView1.Rows[Math.Min(currentIndex, dataGridView1.RowCount - 1)].Cells.Cast<DataGridViewCell>().First(c => c.Visible);
+            if (firstRow >= 0 && firstRow < dataGridView1.RowCount)
+                try { dataGridView1.FirstDisplayedScrollingRowIndex = firstRow; } catch (InvalidOperationException) { }
+            ShowFeedback($"✓  Complaint #{saved.ComplaintId} saved ({saved.Status})." +
+                (complete ? "" : " Some changes were not saved; see the message in the review window.") +
+                (visible ? "" : " It no longer matches the current filters, so it is hidden."), !complete);
+        }
+
+        private void ShowFeedback(string text, bool warning)
+        {
+            countLabel.Text = text;
+            countLabel.ForeColor = warning ? CrmTheme.Danger : CrmTheme.Success;
         }
     }
 }

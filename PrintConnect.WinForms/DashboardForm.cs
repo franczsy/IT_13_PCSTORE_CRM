@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -28,6 +28,7 @@ public sealed class DashboardForm : Form
     private readonly Panel content = new() { Dock = DockStyle.Fill, BackColor = CrmTheme.Background };
     private readonly Panel sidebar = new() { Dock = DockStyle.Left, BackColor = CrmTheme.Sidebar, AutoScroll = true };
     private readonly Dictionary<string, Label> values = new();
+    private Label? ratingDetail;   // Phase 10: "Average of N customer ratings"
     private readonly Label footer = TextLabel("Waiting for API data", 9, CrmTheme.Muted);
     private readonly Button refresh = MakeButton(RefreshText, true);
     private readonly ComboBox period = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 155 };
@@ -82,35 +83,38 @@ public sealed class DashboardForm : Form
         var tagline = TextLabel("Customer relationship hub", 8.5f, Muted);
         tagline.Location = new Point(S(68), S(48));
         sidebar.Controls.Add(tagline);
-        var navCaption = TextLabel("WORKSPACE", 8, Color.FromArgb(100, 116, 139), true);
+        var navCaption = TextLabel("WORKSPACE", 8, Muted, true);
         navCaption.Location = new Point(S(20), S(92));
         sidebar.Controls.Add(navCaption);
         int y = S(118);
-        AddNav("Dashboard", "", () => ShowHome(), ref y);
+        if (Phase8Ui.IsAdmin) AddNav("Dashboard", "", () => ShowHome(), ref y);
         AddNav("Customers", "", () => OpenPage("Customers", new CustomersForm()), ref y);
+        AddNav("Leads & Follow-ups", "", () => OpenPage("Leads & Follow-ups", new LeadsForm()), ref y);   // Phase 9
         AddNav("Products", "", () => OpenPage("Products", new CatalogForm(false)), ref y);
-        AddNav("Inventory", "", () => OpenPage("Inventory", new CatalogForm(true)), ref y);
+        AddNav("Inventory", "", () => OpenPage("Inventory", new InventoryForm()), ref y);   // Phase 10: Stock Watch design
         AddNav("Branches", "", () => OpenPage("Branches", new BranchesForm()), ref y);              // Phase 8C
-        AddNav("Stock Transfers", "", () => OpenPage("Stock Transfers", new StockTransfersForm()), ref y); // Phase 8C
+        if (Phase8Ui.IsManagerOrAdmin) AddNav("Stock Transfers", "", () => OpenPage("Stock Transfers", new StockTransfersForm()), ref y); // Phase 8C
         AddNav("Sales Orders", "", () => OpenPage("Sales Orders", new OrderForm()), ref y);
         AddNav("Returns & Rejections", "", () => OpenPage("Returns & Rejections", new ReturnsForm()), ref y); // Phase 8D
         AddNav("Customer Inquiries", "", () => OpenPage("Customer Inquiries", new Form1()), ref y);
         AddNav("Complaints", "", () => OpenPage("Complaints", new ViewComplaintsForm()), ref y);
-        AddNav("Reports", "", () => OpenPage("Reports", new ReportsForm()), ref y);
-        AddNav("User Management", "", () => ShowPlanned("User Management", "Role-based account administration is planned."), ref y);
-        AddNav("Settings", "", () => ShowPlanned("Settings", "Business settings are planned."), ref y);
+        AddNav("Promotions", "", () => OpenPage("Promotions", new PromotionsForm()), ref y);                    // Phase 9
+        if (Phase8Ui.IsManagerOrAdmin) AddNav("Team", "", () => OpenPage("Team", new TeamForm()), ref y);        // Phase 9
+        if (Phase8Ui.IsAdmin) AddNav("Business Settings", "", () => OpenPage("Business Settings", new BusinessSettingsForm()), ref y); // Phase 9
+        if (Phase8Ui.IsManagerOrAdmin) AddNav("Reports", "", () => OpenPage("Reports", new ReportsForm()), ref y);
         y += S(10);
         AddNav("Logout", "", Logout, ref y);
 
         period.Items.AddRange(new object[] { "Last 7 days", "Last 30 days", "Last 90 days", "All time" });
         period.SelectedIndex = 1;
-        CrmTheme.InputStyle(period);
+        CrmTheme.StyleDropDown(period);   // themed drop-down (was the default look)
+        period.ItemHeight = S(30);
         period.Width = S(160);
         period.Margin = new Padding(0, S(3), S(10), 0);
         period.SelectedIndexChanged += async (_, _) => { if (showingHome) await LoadAsync(); };
         refresh.Click += async (_, _) => await LoadAsync();
         Activated += async (_, _) => { if (showingHome && values.Count > 0) await LoadAsync(); };
-        FormClosed += (_, _) => { if (!loggingOut) login.Close(); };
+        FormClosed += (_, _) => { ApiClient.Logout(); if (!loggingOut) login.Close(); };
 
         // Grid / list rendering hooks are attached exactly once here (ShowHome may run many times).
         recent.CellFormatting += FormatGridCell;
@@ -120,7 +124,10 @@ public sealed class DashboardForm : Form
         activity.ItemHeight = S(50);
         activity.DrawItem += DrawActivityItem;
 
-        ShowHome();
+        if (Phase8Ui.IsAdmin)
+            ShowHome();
+        else
+            OpenPage("Sales Orders", new OrderForm());
     }
 
     private void AddNav(string section, string glyph, Action action, ref int y)
@@ -184,22 +191,15 @@ public sealed class DashboardForm : Form
 
     private static Label TextLabel(string text, float size, Color color, bool bold = false) => new()
     {
-        Text = text, AutoSize = true, ForeColor = color,
+        Text = text, AutoSize = true, ForeColor = color, UseMnemonic = false,   // show "&" literally
         Font = new Font("Segoe UI", size, bold ? FontStyle.Bold : FontStyle.Regular),
         BackColor = Color.Transparent
     };
 
     private static Button MakeButton(string text, bool primary = false)
     {
-        var button = new Button
-        {
-            Text = text, ForeColor = White, BackColor = primary ? Blue : CrmTheme.Header,
-            FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand,
-            Size = new Size(170, 38), Font = new Font("Segoe UI", 10, FontStyle.Bold)
-        };
-        button.FlatAppearance.BorderSize = 0;
-        button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(59, 158, 255) : CrmTheme.Hover;
-        button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(14, 110, 215) : CrmTheme.Border;
+        var button = new Button { Text = text, Size = new Size(170, 38) };
+        CrmTheme.StyleButton(button, primary ? CrmTheme.ButtonKind.Primary : CrmTheme.ButtonKind.Secondary);
         return button;
     }
 
@@ -269,13 +269,15 @@ public sealed class DashboardForm : Form
         heading.Controls.Add(titles, 0, 0);
         heading.Controls.Add(actions, 1, 0);
 
-        var metricRow = Row(6);
+        var metricRow = Row(7);
         AddMetric(metricRow, 0, "CUSTOMERS", "customers", "", CrmTheme.Secondary);
         AddMetric(metricRow, 1, "ORDERS", "orders", "", CrmTheme.Accent);
-        AddMetric(metricRow, 2, "ACTIVE PRODUCTS", "activeProducts", "", Color.FromArgb(167, 139, 250));
+        AddMetric(metricRow, 2, "ACTIVE PRODUCTS", "activeProducts", "", CrmTheme.Accent);
         AddMetric(metricRow, 3, "LOW STOCK", "lowStock", "", CrmTheme.Warning);
         AddMetric(metricRow, 4, "COMPLAINTS", "complaints", "", CrmTheme.Danger);
         AddMetric(metricRow, 5, "PAID SALES (PHP)", "paidSales", "₱", CrmTheme.Success);
+        // Phase 10: average of the 1-5 star ratings customers actually gave on feedback ("No ratings yet" when none).
+        AddMetric(metricRow, 6, "CUSTOMER RATING", "rating", "", CrmTheme.Warning);   // MDL2 "favorite star"
 
         var charts = Row(3, 43, 28, 29);
         charts.Controls.Add(Tile("SALES TREND  •  PAID ORDERS", salesChart, CrmTheme.Secondary), 0, 0);
@@ -335,8 +337,18 @@ public sealed class DashboardForm : Form
         {
             Text = "—", AutoSize = false, Dock = DockStyle.Fill, AutoEllipsis = true,
             TextAlign = ContentAlignment.MiddleLeft, ForeColor = White, BackColor = Color.Transparent,
-            Font = new Font("Segoe UI", key == "paidSales" ? 17 : 24, FontStyle.Bold)
+            Font = new Font("Segoe UI", key is "paidSales" or "rating" ? 17 : 24, FontStyle.Bold)
         };
+        if (key == "rating")
+        {
+            // Second line under the value: "from N ratings" (or a hint when there are none).
+            var detail = new Label
+            {
+                Text = "", AutoSize = false, Dock = DockStyle.Bottom, Height = S(18), AutoEllipsis = true,
+                ForeColor = Muted, BackColor = Color.Transparent, Font = new Font("Segoe UI", 8.5f)
+            };
+            ratingDetail = detail;   // added after the value below, so it docks before the Fill value takes the space
+        }
         var cap = new Label
         {
             Text = caption, AutoSize = false, Dock = DockStyle.Top, Height = S(20), AutoEllipsis = true,
@@ -346,6 +358,7 @@ public sealed class DashboardForm : Form
         badgeRow.Controls.Add(new IconBadge(icon, accent, key != "paidSales") { Size = new Size(S(34), S(34)), Location = new Point(0, 0) });
         // Dock order: Fill first, then the top-docked pieces (last added is outermost).
         card.Controls.Add(number);
+        if (key == "rating" && ratingDetail != null) card.Controls.Add(ratingDetail);
         card.Controls.Add(cap);
         card.Controls.Add(badgeRow);
         layout.Controls.Add(card, index, 0);
@@ -359,11 +372,11 @@ public sealed class DashboardForm : Form
         grid.BackgroundColor = CrmTheme.Panel;
         grid.BorderStyle = BorderStyle.None;
         grid.DefaultCellStyle.BackColor = CrmTheme.Panel;
-        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(19, 44, 82);
-        grid.ColumnHeadersDefaultCellStyle.BackColor = CrmTheme.Panel;
-        grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = CrmTheme.Panel;
+        grid.AlternatingRowsDefaultCellStyle.BackColor = CrmTheme.AltRow;
+        grid.ColumnHeadersDefaultCellStyle.BackColor = CrmTheme.Background;
+        grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = CrmTheme.Background;
         grid.ColumnHeadersDefaultCellStyle.ForeColor = Muted;
-        grid.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI", 9, FontStyle.Bold);
+        grid.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI Semibold", 9);
         grid.ColumnHeadersHeight = S(34);
         grid.RowTemplate.Height = S(34);
         grid.DefaultCellStyle.Font = new Font("Segoe UI", 9.5f);
@@ -482,6 +495,15 @@ public sealed class DashboardForm : Form
                 pair.Value.Text = pair.Key == "paidSales" && value.TryGetDecimal(out var cash)
                     ? "₱" + cash.ToString("N0", CultureInfo.InvariantCulture) : value.ToString();
             }
+            // Phase 10: company rating from the overview (scoped to this company by the API).
+            var (ratingValue, ratingNote) = RatingSummary.Describe(o);
+            if (values.TryGetValue("rating", out var ratingLabel))
+            {
+                ratingLabel.Text = ratingValue;
+                ratingLabel.Font = new Font("Segoe UI", ratingValue.Contains('/') ? 17 : 12, FontStyle.Bold);
+                ratingLabel.ForeColor = ratingValue.Contains('/') ? White : Muted;
+            }
+            if (ratingDetail != null) ratingDetail.Text = ratingNote;
             var saleRows = sales.RootElement.EnumerateArray().Select(x => x.Clone()).ToArray();
             var stockRows = stock.RootElement.EnumerateArray().Select(x => x.Clone()).ToArray();
             var complaintRows = complaints.RootElement.EnumerateArray().Select(x => x.Clone()).ToArray();
@@ -587,27 +609,6 @@ public sealed class DashboardForm : Form
     private static DateTime Date(JsonElement e, string name) => DateTime.TryParse(Str(e, name), out var d) ? d : DateTime.MinValue;
     private static bool IsPaid(string status) => string.Equals(status, "Paid", StringComparison.OrdinalIgnoreCase) || string.Equals(status, "Delivered", StringComparison.OrdinalIgnoreCase);
 
-    private void ShowPlanned(string title, string description)
-    {
-        CloseEmbeddedPage();
-        showingHome = false;
-        HighlightSection(title);
-        body.Visible = true;
-        body.BringToFront();
-        body.AutoScrollMinSize = Size.Empty;
-        // Detach (do not dispose) the dashboard board so it can be reused; dispose old placeholders.
-        foreach (Control old in body.Controls.Cast<Control>().ToArray())
-        {
-            body.Controls.Remove(old);
-            if (old != board) old.Dispose();
-        }
-        var card = new RoundedCard { Location = new Point(S(28), S(28)), Size = new Size(S(560), S(160)), Padding = new Padding(S(24)) };
-        card.Controls.Add(new Label { Text = description, ForeColor = Muted, BackColor = Color.Transparent,
-            Font = new Font("Segoe UI", 11), AutoSize = true, Location = new Point(S(26), S(86)) });
-        card.Controls.Add(new Label { Text = title, ForeColor = White, BackColor = Color.Transparent,
-            Font = new Font("Segoe UI Semibold", 22, FontStyle.Bold), AutoSize = true, Location = new Point(S(24), S(26)) });
-        body.Controls.Add(card);
-    }
     private void Logout()
     {
         CloseEmbeddedPage();
@@ -616,6 +617,19 @@ public sealed class DashboardForm : Form
         login.Show();
         loggingOut = true;
         Close();
+    }
+}
+
+// Phase 10: dashboard text for the company rating (reports/overview: ratingAverage, ratingCount).
+internal static class RatingSummary
+{
+    internal static (string Value, string Detail) Describe(JsonElement overview)
+    {
+        int count = overview.TryGetProperty("ratingCount", out var c) && c.TryGetInt32(out var n) ? n : 0;
+        decimal? average = overview.TryGetProperty("ratingAverage", out var a) && a.ValueKind == JsonValueKind.Number ? a.GetDecimal() : null;
+        if (count == 0 || average is null) return ("No ratings yet", "Ratings appear when customers rate their feedback");
+        var value = Math.Round(average.Value, 1, MidpointRounding.AwayFromZero).ToString("0.0", CultureInfo.InvariantCulture) + " / 5";
+        return (value, $"★ average of {count:N0} customer rating{(count == 1 ? "" : "s")}");
     }
 }
 
@@ -726,9 +740,10 @@ internal sealed class SparkChart : Control
     internal SinglePeriod? SinglePeriod { get => singlePeriod; set { singlePeriod = value; hoverIndex = -1; Invalidate(); } }
 
     private static readonly Color[] Palette = {
-        Color.FromArgb(22, 139, 255), Color.FromArgb(34, 197, 94),
-        Color.FromArgb(245, 158, 11), Color.FromArgb(239, 68, 68),
-        Color.FromArgb(167, 139, 250), Color.FromArgb(56, 189, 248) };
+        // Theme-aligned series colours, distinguishable on white.
+        CrmTheme.Accent, Color.FromArgb(22, 128, 82),
+        Color.FromArgb(202, 111, 13), Color.FromArgb(190, 45, 70),
+        Color.FromArgb(139, 92, 246), Color.FromArgb(14, 116, 144) };
     public SparkChart() { DoubleBuffered = true; ResizeRedraw = true; BackColor = CrmTheme.Panel; ForeColor = CrmTheme.Text; }
 
     private float K => DeviceDpi / 96f;

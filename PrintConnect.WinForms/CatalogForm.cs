@@ -111,12 +111,21 @@ public class CatalogForm : Form
         toolbar.Controls.Add(actions, 1, 0);
 
         var refresh = Button("↻  Refresh", async () => await LoadRows());
-        var add = Button(inventory ? "Set Stock" : "+  Add Product", async () => await Edit());
+        var add = Button(inventory ? "Update Stock" : "+  Add Product", async () => await AddOrAdjustAsync());
         // Right-to-left flow: first added appears right-most. Visual order: Add, Edit, Archive, Refresh.
         actions.Controls.Add(StyleToolButton(refresh, ToolButtonKind.Secondary));
-        if (!inventoryMode) actions.Controls.Add(StyleToolButton(Button("Archive Product", async () => await Archive()), ToolButtonKind.Danger));
-        if (!inventoryMode) actions.Controls.Add(StyleToolButton(Button("Edit Product", async () => await EditExisting()), ToolButtonKind.Secondary));
-        actions.Controls.Add(StyleToolButton(add, ToolButtonKind.Primary));
+        if (!inventoryMode && Phase8Ui.IsManagerOrAdmin) actions.Controls.Add(StyleToolButton(Button("Archive Product", async () => await Archive()), ToolButtonKind.Danger));
+        if (!inventoryMode && Phase8Ui.IsManagerOrAdmin) actions.Controls.Add(StyleToolButton(Button("Edit Product", async () => await EditExisting()), ToolButtonKind.Secondary));
+        if (Phase8Ui.IsManagerOrAdmin)
+            actions.Controls.Add(StyleToolButton(add, ToolButtonKind.Primary));
+        // QA: at narrow widths the fixed 340px search column covered "+ Add Product" (the right-to-left row overflows
+        // to the left). Shrink the search box (down to 160px) so every action button stays fully visible.
+        void FitSearch()
+        {
+            int need = actions.GetPreferredSize(Size.Empty).Width + S(8);
+            toolbar.ColumnStyles[0].Width = Math.Max(S(160), Math.Min(S(340), toolbar.ClientSize.Width - need));
+        }
+        toolbar.Resize += (_, _) => FitSearch();
         search.TextChanged += (_, _) => Display();
 
         CrmTheme.Grid(grid);
@@ -171,20 +180,13 @@ public class CatalogForm : Form
         button.Height = S(40);
         button.Margin = new Padding(S(10), 0, 0, 0);
         button.Padding = new Padding(S(8), 0, S(8), 0);
-        button.FlatAppearance.BorderSize = 0;
-        switch (kind)
+        // Shared theme styles (purple primary, bordered secondary, red-text danger, readable disabled state).
+        CrmTheme.StyleButton(button, kind switch
         {
-            case ToolButtonKind.Danger:
-                button.BackColor = CrmTheme.Blend(CrmTheme.Panel, CrmTheme.Danger, 0.16f);
-                button.ForeColor = Color.FromArgb(252, 165, 165);
-                button.FlatAppearance.MouseOverBackColor = CrmTheme.Blend(CrmTheme.Panel, CrmTheme.Danger, 0.30f);
-                button.FlatAppearance.MouseDownBackColor = CrmTheme.Blend(CrmTheme.Panel, CrmTheme.Danger, 0.42f);
-                break;
-            case ToolButtonKind.Secondary:
-                button.BackColor = CrmTheme.Header;
-                button.ForeColor = CrmTheme.Text;
-                break;
-        }
+            ToolButtonKind.Primary => CrmTheme.ButtonKind.Primary,
+            ToolButtonKind.Danger => CrmTheme.ButtonKind.Danger,
+            _ => CrmTheme.ButtonKind.Secondary
+        });
         return button;
     }
 
@@ -225,9 +227,9 @@ public class CatalogForm : Form
     {
         grid.BackgroundColor = CrmTheme.Panel;
         grid.DefaultCellStyle.BackColor = CrmTheme.Panel;
-        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(19, 44, 82);
-        grid.ColumnHeadersDefaultCellStyle.BackColor = CrmTheme.Panel;
-        grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = CrmTheme.Panel;
+        grid.AlternatingRowsDefaultCellStyle.BackColor = CrmTheme.AltRow;
+        grid.ColumnHeadersDefaultCellStyle.BackColor = CrmTheme.Background;
+        grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = CrmTheme.Background;
         grid.ColumnHeadersDefaultCellStyle.ForeColor = CrmTheme.Muted;
         grid.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI", 9, FontStyle.Bold);
         grid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
@@ -269,11 +271,11 @@ public class CatalogForm : Form
     {
         if (e.RowIndex < 0 || e.CellStyle == null || e.RowIndex >= grid.RowCount) return;
         if (StockAccent(grid.Rows[e.RowIndex]) is not Color accent) return;
-        e.CellStyle.BackColor = CrmTheme.Blend(CrmTheme.Panel, accent, 0.10f);
+        e.CellStyle.BackColor = CrmTheme.Blend(CrmTheme.Panel, CrmTheme.StatusBack(accent), 0.7f);
         if (grid.Columns[e.ColumnIndex].DataPropertyName == "Stock")
         {
             e.CellStyle.ForeColor = accent;
-            e.CellStyle.SelectionForeColor = Color.White;
+            e.CellStyle.SelectionForeColor = accent;
             e.CellStyle.Font = qtyFont;
         }
     }
@@ -406,7 +408,7 @@ public class CatalogForm : Form
         countLabel.Text = $"Showing {shown:N0} of {rows.Length:N0} records";
         if (!loadedOnce) return;
         if (rows.Length == 0)
-            SetState(inventoryMode ? "No inventory records yet.\nUse Set Stock to record quantities for a product." : "No products yet.\nUse + Add Product to create your first product.");
+            SetState(inventoryMode ? "No inventory records yet.\nUse Update Stock to record branch quantities." : "No products yet.\nUse + Add Product to create your first product.");
         else if (shown == 0)
             SetState($"No {Noun} match the current search and filters.\nPress Reset Filters to show all {Noun}.");
         else SetState(null);
@@ -429,75 +431,22 @@ public class CatalogForm : Form
         var match = rows.FirstOrDefault(x => GetInt(x, "productId") == id);
         return match.ValueKind == JsonValueKind.Undefined ? null : match;
     }
-    private async System.Threading.Tasks.Task Edit()
+    private async System.Threading.Tasks.Task AddOrAdjustAsync()
     {
-        var selected = Selected();
-        if (inventoryMode)
+        if (!Phase8Ui.IsManagerOrAdmin) return;
+        if (!inventoryMode)
         {
-            // Choose an existing product even when it has no inventory record yet.
-            using var resp = await ApiClient.Http.GetAsync(PathPrefix + "products");
-            if (!resp.IsSuccessStatusCode) { MessageBox.Show("Cannot load product catalog."); return; }
-            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync());
-            var products = doc.RootElement.EnumerateArray().Where(x => GetBool(x, "isActive")).Select(x => new ProductChoice(GetInt(x, "productId"), GetString(x, "productCode") + " — " + GetString(x, "productName"))).ToList();
-            if (products.Count == 0) { MessageBox.Show("Add a product first."); return; }
-
-            // Phase 8C: stock is counted per branch. Load active branches and each branch's quantities so the
-            // dialog edits the chosen branch's own quantity (the grid above shows company-wide totals).
-            var branchChoices = new List<ProductChoice>();
-            var branchQty = new Dictionary<(int Branch, int Product), decimal>();
-            try
-            {
-                using var bresp = await ApiClient.Http.GetAsync(PathPrefix + "branches");
-                bresp.EnsureSuccessStatusCode();
-                using var bdoc = JsonDocument.Parse(await bresp.Content.ReadAsStringAsync());
-                foreach (var b in bdoc.RootElement.EnumerateArray().Where(b => GetBool(b, "isActive")))
-                {
-                    var bid = GetInt(b, "branchId");
-                    branchChoices.Add(new ProductChoice(bid, GetString(b, "branchCode") + " — " + GetString(b, "branchName")));
-                    using var iresp = await ApiClient.Http.GetAsync(PathPrefix + $"branches/{bid}/inventory");
-                    iresp.EnsureSuccessStatusCode();
-                    using var idoc = JsonDocument.Parse(await iresp.Content.ReadAsStringAsync());
-                    foreach (var r in idoc.RootElement.EnumerateArray()) branchQty[(bid, GetInt(r, "productId"))] = GetDecimal(r, "quantityOnHand");
-                }
-            }
-            catch (Exception ex) { MessageBox.Show("Cannot load branches: " + ex.Message); return; }
-            if (branchChoices.Count == 0) { MessageBox.Show("No active branch. Activate a branch first."); return; }
-
-            using var form = new Form { Text = "Update Stock", Size = new Size(440, 290), StartPosition = FormStartPosition.CenterParent };
-            var branchCombo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, DataSource = branchChoices, DisplayMember = "Label", ValueMember = "Id", Width = 365 };
-            var combo = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, DataSource = products, DisplayMember = "Label", ValueMember = "Id", Width = 365 };
-            if (selected.HasValue && selected.Value.ValueKind != JsonValueKind.Undefined) combo.SelectedValue = GetInt(selected.Value, "productId");
-            var qty = new NumericUpDown { Maximum = 100000000, DecimalPlaces = 0, Width = 365 };
-            var reorder = new NumericUpDown { Maximum = 100000000, DecimalPlaces = 2, Width = 365 };
-            void Populate()
-            {
-                if (combo.SelectedValue is not int productId || branchCombo.SelectedValue is not int branchId) return;
-                qty.Value = branchQty.GetValueOrDefault((branchId, productId));
-                var match = rows.FirstOrDefault(x => GetInt(x, "productId") == productId);
-                reorder.Value = match.ValueKind == JsonValueKind.Undefined ? 0 : GetDecimal(match, "reorderLevel");
-            }
-            branchCombo.SelectedIndexChanged += (_, _) => Populate();
-            // Live preview of the status this stock level will display (same rule as the table above).
-            var preview = new Label { AutoSize = true };
-            void UpdatePreview()
-            {
-                var state = qty.Value <= 0 ? "OUT OF STOCK" : qty.Value <= reorder.Value ? "LOW STOCK" : "IN STOCK";
-                preview.Text = "●  " + state;
-                preview.ForeColor = CrmTheme.StatusColor(state);
-            }
-            qty.ValueChanged += (_, _) => UpdatePreview();
-            reorder.ValueChanged += (_, _) => UpdatePreview();
-            combo.SelectedIndexChanged += (_, _) => Populate(); Populate();
-            UpdatePreview();
-            string? ValidateStock() => combo.SelectedValue is int ? null : "Choose a product to update.";
-            if (!ShowFields(form, ValidateStock, ("Branch", branchCombo), ("Product", combo), ("Quantity at this branch", qty), ("Reorder level (company-wide)", reorder), ("Resulting status at this branch", preview))) return;
-            await Send(System.Net.Http.HttpMethod.Put, PathPrefix + $"inventory/{combo.SelectedValue}?branchId={branchCombo.SelectedValue}", new { quantityOnHand = qty.Value, reorderLevel = reorder.Value });
-        }
-        else
-        {
-            // Add button creates; edit button invokes EditExisting below.
             await ProductEditor(null);
+            return;
         }
+
+        var productId = grid.CurrentRow?.DataBoundItem is InventoryRow row ? (int?)row.ProductId : null;
+        using var dialog = new StockAdjustDialog(PathPrefix, productId);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
+
+        await LoadRows();
+        if (dialog.ResultMessage is { } confirmation && status.Text.StartsWith("Loaded", StringComparison.Ordinal))
+            status.Text = confirmation;
     }
     private async System.Threading.Tasks.Task ProductEditor(JsonElement? selected)
     {
@@ -510,7 +459,9 @@ public class CatalogForm : Form
             ? "Product code and product name are required." : null;
         if (!ShowFields(form, Validate, ("Product code / SKU", code), ("Product name", name), ("Unit price (₱ PHP)", price))) return;
         if (string.IsNullOrWhiteSpace(code.Text) || string.IsNullOrWhiteSpace(name.Text)) { MessageBox.Show("Code and name are required."); return; }
-        var data = new { productCode = code.Text.Trim(), productName = name.Text.Trim(), unitPrice = price.Value, isActive = true };
+        // Editing keeps the product's current status: an archived product stays archived (QA: it was silently reactivated).
+        bool isActive = !selected.HasValue || GetBool(selected.Value, "isActive");
+        var data = new { productCode = code.Text.Trim(), productName = name.Text.Trim(), unitPrice = price.Value, isActive };
         await Send(selected.HasValue ? System.Net.Http.HttpMethod.Put : System.Net.Http.HttpMethod.Post,
             PathPrefix + "products" + (selected.HasValue ? "/" + GetInt(selected.Value, "productId") : ""), data);
     }
@@ -556,12 +507,7 @@ public class CatalogForm : Form
         var cancel = new Button { Text = "Cancel", DialogResult = DialogResult.Cancel };
         foreach (var (button, primary) in new[] { (save, true), (cancel, false) })
         {
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 0;
-            button.BackColor = primary ? CrmTheme.Accent : CrmTheme.Header;
-            button.ForeColor = Color.White;
-            button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(59, 158, 255) : CrmTheme.Hover;
-            button.Font = new Font("Segoe UI", 10, FontStyle.Bold);
+            CrmTheme.StyleButton(button, primary ? CrmTheme.ButtonKind.Primary : CrmTheme.ButtonKind.Secondary);
             button.Size = new Size(S(110), S(38));
             button.Cursor = Cursors.Hand;
             button.Margin = new Padding(S(10), 0, 0, 0);
@@ -603,5 +549,5 @@ public class CatalogForm : Form
     }
     private record ProductRow(int ProductId, string Code, string Name, decimal PricePHP, string Status);
     private record InventoryRow(int ProductId, string Code, string Name, decimal Stock, decimal ReorderLevel, string Status);
-    private record ProductChoice(int Id, string Label);
+
 }

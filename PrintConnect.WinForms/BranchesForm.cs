@@ -26,7 +26,7 @@ public sealed class BranchesForm : Form
     private readonly Button editButton = CrmTheme.Button("Edit Branch");
     private readonly Button activateButton = CrmTheme.Button("Activate");
     private readonly Button deactivateButton = CrmTheme.Button("Deactivate");
-    private readonly Button setStockButton = CrmTheme.Button("Set Stock at Branch");
+    private readonly Button setStockButton = CrmTheme.Button("Update Branch Stock");
     private readonly Button refreshButton = CrmTheme.Button("↻  Refresh");
     private JsonElement[] branches = Array.Empty<JsonElement>();
     private string Prefix => $"tenant/{ApiClient.CompanyId}/";
@@ -179,41 +179,14 @@ public sealed class BranchesForm : Form
     {
         if (Selected() is not JsonElement b) { Info("Select a branch first."); return; }
         if (!Bool(b, "isActive")) { Info("⚠  Activate the branch before setting stock.", true); return; }
+        if (!IsManagerOrAdmin) return;
         var branchId = Int(b, "branchId");
-        JsonElement[] products, stock;
-        try
-        {
-            products = (await GetArrayAsync(Prefix + "products")).Where(p => Bool(p, "isActive")).ToArray();
-            stock = await GetArrayAsync(Prefix + $"branches/{branchId}/inventory");
-        }
-        catch (Exception ex) { Info("⚠  " + ex.Message, true); return; }
-        if (products.Length == 0) { Info("Add a product first."); return; }
+        var productId = int.TryParse(stockGrid.CurrentRow?.Cells["Product ID"].Value?.ToString(), out var selected)
+            ? (int?)selected : null;
+        using var dialog = new StockAdjustDialog(Prefix, productId, branchId);
+        if (dialog.ShowDialog(this) != DialogResult.OK) return;
 
-        var current = stock.ToDictionary(s => Int(s, "productId"), s => Dec(s, "quantityOnHand"));
-        var combo = new ComboBox();
-        CrmTheme.StyleDropDown(combo, "Choose a product");
-        combo.Items.AddRange(products.Select(p => (object)new Choice(Int(p, "productId"), $"{Str(p, "productCode")} — {Str(p, "productName")}")).ToArray());
-        var qty = new NumericUpDown { Maximum = 1000000, DecimalPlaces = 0 };
-        var info = new Label { AutoSize = true, ForeColor = CrmTheme.Muted, Text = "Choose a product." };
-        combo.SelectedIndexChanged += (_, _) =>
-        {
-            if (combo.SelectedItem is Choice c)
-            {
-                var q = current.GetValueOrDefault(c.Id);
-                qty.Value = Math.Min(qty.Maximum, q);
-                info.Text = $"Current quantity at {Str(b, "branchCode")}: {q:0.##}. Other branches are not affected.";
-            }
-        };
-        if (stockGrid.CurrentRow?.Cells["Product ID"].Value?.ToString() is string pid && int.TryParse(pid, out var preselect))
-            combo.SelectedItem = combo.Items.Cast<Choice>().FirstOrDefault(c => c.Id == preselect);
-        if (!ShowEditor(this, $"Set Stock at {Str(b, "branchCode")}", () => combo.SelectedItem is Choice ? null : "Choose a product.",
-                ("Product", combo), ("Counted quantity at this branch", qty), ("Note", info))) return;
-        var chosen = (Choice)combo.SelectedItem!;
-        // Reorder level is company-wide; keep the current value by sending the existing one.
-        var result = await SendAsync(HttpMethod.Put, Prefix + $"inventory/{chosen.Id}?branchId={branchId}",
-            new { quantityOnHand = qty.Value, reorderLevel = (decimal?)null, reason = $"Stock count at {Str(b, "branchCode")}" });
-        if (!result.Ok) { Info("⚠  " + result.Message, true); MessageBox.Show(this, result.Message, "Set Stock", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
-        Info($"✓  Stock for {chosen.Label} at {Str(b, "branchCode")} set to {qty.Value:0}.");
         await LoadAsync();
+        if (dialog.ResultMessage is { } confirmation) Info("✓  " + confirmation);
     }
 }

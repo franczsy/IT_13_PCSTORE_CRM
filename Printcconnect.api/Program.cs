@@ -1,8 +1,10 @@
-using Microsoft.AspNetCore.Identity;
+﻿using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using PrintConnect.domain.entities;
 using PrintConnect.domain.Entities;
 using PrintConnect.infrastructure.Data;
+using Printcconnect.api;
+using Printcconnect.api.Crm;
 using Printcconnect.api.Provisioning;
 using Printcconnect.api.Sales;
 using Printcconnect.api.Security;
@@ -63,15 +65,10 @@ app.Use(async (context, next) =>
 });
 
 // A suspended/unmapped tenant reaching the factory is a 403, not a 500.
-app.Use(async (context, next) =>
-{
-    try { await next(); }
-    catch (TenantUnavailableException ex) when (!context.Response.HasStarted)
-    {
-        context.Response.StatusCode = StatusCodes.Status403Forbidden;
-        await context.Response.WriteAsync(ex.Message);
-    }
-});
+// Phase 9: unreachable databases answer 503 and unexpected errors 500 with a reference, instead of
+// escaping the pipeline. See ErrorHandling.cs.
+app.UseApiErrorHandling();
+app.ReportDatabaseStatusOnStart();
 
 app.UseAuthentication();
 app.UseAuthorization();
@@ -89,8 +86,13 @@ var secured = app.MapGroup("")
 
 // Phase 5: a protected probe to validate the same bearer authentication
 // used by product and inventory endpoints, before opening the dashboard.
-secured.MapGet("/auth/check", (System.Security.Claims.ClaimsPrincipal user) =>
-    Results.Ok(new { authenticated = user.Identity?.IsAuthenticated == true }));
+secured.MapGet("/auth/check", async (System.Security.Claims.ClaimsPrincipal user, AccessResolver resolver) =>
+{
+    var access = await resolver.ResolveAsync(user);
+    return access.UserFound && !access.LockedOut && !access.SessionRevoked
+        ? Results.Ok(new { authenticated = true })
+        : Results.StatusCode(StatusCodes.Status403Forbidden);
+});
 
 // Phase 8A: who am I, which company and role. The desktop client uses this instead of a
 // hard-coded company ID. Returns Master-level facts only.
@@ -116,30 +118,8 @@ secured.MapGet("/auth/me", async (System.Security.Claims.ClaimsPrincipal user, A
 // ---------- MASTER DB (platform administration: Super Admin only) ----------
 var platform = app.MapGroup("/platform").RequireAuthorization(Policies.PlatformSuperAdmin);
 
-platform.MapPost("/companies", async (CreateCompanyRequest request, MasterCrmDbContext db,
-    System.Security.Claims.ClaimsPrincipal user, HttpContext http) =>
-{
-    var company = request.Company;
-    var companyDb = request.CompanyDb;
-    company.CompanyId = 0;               // never trust client-supplied keys
-    companyDb.CompanyDatabaseId = 0;
-
-    await using var tx = await db.Database.BeginTransactionAsync();
-    db.Companies.Add(company);
-    await db.SaveChangesAsync();
-
-    companyDb.CompanyId = company.CompanyId;
-    db.CompanyDatabases.Add(companyDb);
-    PlatformAudit.Add(db, "Company.Created", true,
-        user.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value, user.Identity?.Name,
-        "Company", company.CompanyId.ToString(), company.CompanyId,
-        new { company.CompanyCode, company.CompanyName, companyDb.ServerName, companyDb.DatabaseName },
-        http.Connection.RemoteIpAddress?.ToString());
-    await db.SaveChangesAsync();
-    await tx.CommitAsync();
-
-    return Results.Ok(new { Message = "Company created successfully!", CompanyId = company.CompanyId });
-});
+platform.MapPlatformAdministration();
+platform.MapPlatformCommercial();   // Phase 9: subscriptions, terms and conditions
 
 platform.MapPost("/devices", async (Device device, MasterCrmDbContext db,
     System.Security.Claims.ClaimsPrincipal user, HttpContext http) =>
@@ -159,6 +139,11 @@ platform.MapPost("/devices", async (Device device, MasterCrmDbContext db,
 // Phase 8A: every tenant route requires an active membership in {companyId}.
 // Elevated operations add a stricter policy on top. Super Admin has no membership => 403.
 var tenant = app.MapGroup("/tenant/{companyId:int}").RequireAuthorization(Policies.TenantAnyRole);
+
+// Phase 9: customers (with Staff assignment scope), leads, follow-ups, promotions, retention,
+// business settings, staff performance, terms acceptance, and team management. See Crm/CrmEndpoints.cs.
+tenant.MapGroup("").MapCrmWorkflows();
+tenant.MapTeamManagement();
 
 tenant.MapPost("/products", async (
     int companyId, Product product, ITenantCrmDbContextFactory tenantFactory) =>
@@ -201,8 +186,18 @@ tenant.MapPost("/inquiries", async (
     var allowed = new[] { "Inquiry", "Feedback" };
     if (!allowed.Contains(inquiry.Type, StringComparer.OrdinalIgnoreCase))
         return Results.BadRequest("Type must be Inquiry, Complaint or Feedback.");
+    // Phase 10: optional 1-5 star rating, accepted only on customer feedback.
+    if (inquiry.Rating is int rating)
+    {
+        if (!string.Equals(inquiry.Type, "Feedback", StringComparison.OrdinalIgnoreCase))
+            return Results.BadRequest(new { message = "A star rating can only be recorded with customer feedback." });
+        if (rating is < 1 or > 5)
+            return Results.BadRequest(new { message = "The rating must be from 1 to 5 stars." });
+    }
 
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
+    inquiry.InquiryId = 0;
+    inquiry.CreatedAt = DateTime.UtcNow;
     tenantDb.Inquiries.Add(inquiry);
     await tenantDb.SaveChangesAsync();
     return Results.Ok(new { Message = $"{inquiry.Type} submitted successfully!", InquiryId = inquiry.InquiryId });
@@ -255,44 +250,44 @@ tenant.MapGet("/complaints", async (
         .OrderByDescending(c => c.CreatedAt).ToListAsync());
 });
 
+// Any tenant role may move a complaint between Open, In Progress and Resolved (front-line handling).
+// Editing the complaint's details is Manager/Admin only: see Crm/ComplaintEndpoints.cs.
 tenant.MapPut("/complaints/{id:int}/status", async (
-    int companyId, int id, UpdateStatusRequest request, ITenantCrmDbContextFactory factory) =>
+    int companyId, int id, UpdateStatusRequest request, ITenantCrmDbContextFactory factory,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
 {
     if (request.Status is not ("Open" or "In Progress" or "Resolved"))
-        return Results.BadRequest("Status must be Open, In Progress, or Resolved.");
+        return Results.BadRequest(new { message = "Status must be Open, In Progress, or Resolved." });
     await using var db = await factory.CreateAsync(companyId);
     var complaint = await db.Complaints.FindAsync(id);
-    if (complaint == null) return Results.NotFound();
-    complaint.Status = request.Status;
-    await db.SaveChangesAsync();
+    if (complaint == null) return Results.NotFound(new { message = "Complaint not found. It may have been removed; refresh the list." });
+    if (complaint.Status != request.Status)
+    {
+        var me = await resolver.ResolveAsync(user);
+        complaint.Status = request.Status;
+        complaint.UpdatedAt = DateTime.UtcNow;
+        complaint.UpdatedByName = me.DisplayName ?? me.Email;   // Phase 10
+        await db.SaveChangesAsync();
+    }
     return Results.Ok(complaint);
 });
+tenant.MapGroup("").MapComplaintReview();   // Phase 10: GET /complaints/{id}, PUT /complaints/{id}
 
-tenant.MapPost("/customers", async (
-    int companyId, Customer customer, ITenantCrmDbContextFactory tenantFactory) =>
-{
-    await using var tenantDb = await tenantFactory.CreateAsync(companyId);
-    tenantDb.Customers.Add(customer);
-    await tenantDb.SaveChangesAsync();
-    return Results.Ok(new { Message = "Customer added successfully!", CustomerId = customer.CustomerId });
-});
-
-tenant.MapGet("/customers", async (
-    int companyId, ITenantCrmDbContextFactory tenantFactory) =>
-{
-    await using var tenantDb = await tenantFactory.CreateAsync(companyId);
-    return Results.Ok(await tenantDb.Customers.ToListAsync());
-});
+// Phase 9: GET/POST /customers moved to Crm/CrmEndpoints.cs (validated DTO, Staff assignment scope).
 
 // Phase 8B: a new sale is created as a completed ("Paid") order and deducts stock atomically.
 // 400 = invalid request, 409 = insufficient stock (with requested/available per product).
 // Nothing is written unless every line can be fulfilled. See Sales/SalesService.cs.
+// Phase 9: Staff may record sales only for customers they are authorized to see.
 tenant.MapPost("/orders", async (
     int companyId, CreateOrderRequest request, ITenantCrmDbContextFactory tenantFactory,
     SalesService sales, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
+    if (await tenantDb.Customers.AnyAsync(c => c.CustomerId == request.CustomerId, ct) &&
+        !await CustomerScope.CanSeeCustomerAsync(tenantDb, me, request.CustomerId, ct))
+        return CustomerScope.NotAssigned();
     var items = (request.Items ?? []).Select(i => (i.ProductId, i.Quantity)).ToList();
 
     var result = await sales.CreateCompletedSaleAsync(tenantDb, request.CustomerId, request.BranchId, items,
@@ -322,10 +317,12 @@ tenant.MapPost("/orders", async (
 
 // Phase 8B: projected to a DTO (the Phase 7 version returned entities and failed with a JSON reference cycle).
 tenant.MapGet("/orders", async (
-    int companyId, ITenantCrmDbContextFactory tenantFactory) =>
+    int companyId, ITenantCrmDbContextFactory tenantFactory, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
 {
     await using var tenantDb = await tenantFactory.CreateAsync(companyId);
+    var scope = await CustomerScope.AuthorizedIdsAsync(tenantDb, await resolver.ResolveAsync(user));
     var orders = await tenantDb.Orders.AsNoTracking()
+        .Where(o => scope == null || scope.Contains(o.CustomerId))
         .OrderByDescending(o => o.OrderDate)
         .Select(o => new
         {
@@ -343,10 +340,12 @@ tenant.MapGet("/orders", async (
 
 // ---------- Phase 8D: order lifecycle, returns and rejections ----------
 // Read / request / receive / inspect: any tenant role. Cancellations and every stock decision: Manager/Admin.
-tenant.MapGet("/orders/lookup", async (int companyId, string? term, int? take, ITenantCrmDbContextFactory factory) =>
+tenant.MapGet("/orders/lookup", async (int companyId, string? term, int? take, ITenantCrmDbContextFactory factory,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
 {
     await using var db = await factory.CreateAsync(companyId);
-    var q = db.Orders.AsNoTracking().AsQueryable();
+    var scope = await CustomerScope.AuthorizedIdsAsync(db, await resolver.ResolveAsync(user));
+    var q = db.Orders.AsNoTracking().Where(o => scope == null || scope.Contains(o.CustomerId));
     var t = term?.Trim().TrimStart('#') ?? "";
     if (t.Length > 0)
         q = int.TryParse(t, out var id) ? q.Where(o => o.OrderId == id || o.Customer!.CustomerName.Contains(t))
@@ -357,9 +356,11 @@ tenant.MapGet("/orders/lookup", async (int companyId, string? term, int? take, I
         .ToListAsync());
 });
 
-tenant.MapGet("/orders/{orderId:int}/returnable", async (int companyId, int orderId, ITenantCrmDbContextFactory factory, ReturnsService returns, CancellationToken ct) =>
+tenant.MapGet("/orders/{orderId:int}/returnable", async (int companyId, int orderId, ITenantCrmDbContextFactory factory, ReturnsService returns,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user, CancellationToken ct) =>
 {
     await using var db = await factory.CreateAsync(companyId);
+    if (await CustomerScope.DenyOrderAsync(db, await resolver.ResolveAsync(user), orderId, ct) is { } denied) return denied;
     return (await returns.GetOrderAsync(db, orderId, ct)).ToHttp();
 });
 
@@ -368,6 +369,7 @@ tenant.MapPost("/orders/{orderId:int}/dispatch", async (int companyId, int order
 {
     await using var db = await factory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
+    if (await CustomerScope.DenyOrderAsync(db, me, orderId, ct) is { } denied) return denied;
     return (await returns.DispatchAsync(db, orderId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
 });
 
@@ -376,6 +378,7 @@ tenant.MapPost("/orders/{orderId:int}/deliver", async (int companyId, int orderI
 {
     await using var db = await factory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
+    if (await CustomerScope.DenyOrderAsync(db, me, orderId, ct) is { } denied) return denied;
     return (await returns.DeliverAsync(db, orderId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
 });
 
@@ -392,14 +395,17 @@ tenant.MapPost("/returns", async (int companyId, CreateReturnRequest request, IT
 {
     await using var db = await factory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
+    if (await CustomerScope.DenyOrderAsync(db, me, request.OrderId, ct) is { } denied) return denied;
     return (await returns.CreateReturnAsync(db, request.OrderId, request.ReturnType, request.Reason, request.Items, request.ClientRequestId,
         new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
 });
 
-tenant.MapGet("/returns", async (int companyId, string? status, int? orderId, int? take, ITenantCrmDbContextFactory factory) =>
+tenant.MapGet("/returns", async (int companyId, string? status, int? orderId, int? take, ITenantCrmDbContextFactory factory,
+    AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
 {
     await using var db = await factory.CreateAsync(companyId);
-    var q = db.SalesReturns.AsNoTracking().AsQueryable();
+    var scope = await CustomerScope.AuthorizedIdsAsync(db, await resolver.ResolveAsync(user));
+    var q = db.SalesReturns.AsNoTracking().Where(r => scope == null || scope.Contains(r.Order!.CustomerId));
     if (!string.IsNullOrWhiteSpace(status)) q = q.Where(r => r.Status == status);
     if (orderId is int oid) q = q.Where(r => r.OrderId == oid);
     return Results.Ok(await q.OrderByDescending(r => r.SalesReturnId).Take(Math.Clamp(take ?? 200, 1, 1000))
@@ -424,6 +430,7 @@ tenant.MapPost("/returns/{returnId:int}/receive", async (int companyId, int retu
 {
     await using var db = await factory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
+    if (await CustomerScope.DenyReturnAsync(db, me, returnId, ct) is { } denied) return denied;
     return (await returns.ReceiveAsync(db, returnId, request.ReceivingBranchId, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
 });
 
@@ -432,6 +439,7 @@ tenant.MapPost("/returns/{returnId:int}/inspect", async (int companyId, int retu
 {
     await using var db = await factory.CreateAsync(companyId);
     var me = await resolver.ResolveAsync(user);
+    if (await CustomerScope.DenyReturnAsync(db, me, returnId, ct) is { } denied) return denied;
     return (await returns.InspectAsync(db, returnId, request.Items, new StockActor(me.UserId, me.DisplayName ?? me.Email), ct)).ToHttp();
 });
 
@@ -745,8 +753,14 @@ tenant.MapGet("/reports/overview", async (
         i.QuantityOnHand > 0 && i.QuantityOnHand <= i.ReorderLevel);
     var outOfStock = await db.Products.CountAsync(p => p.IsActive &&
         !db.Inventories.Any(i => i.ProductId == p.ProductId && i.QuantityOnHand > 0));
-    return Results.Ok(new { activeProducts, customers, orders, paidSales, complaints, openComplaints, lowStock, outOfStock });
-}).RequireAuthorization(Policies.TenantAdmin);
+    // Phase 10: company rating = average of the star ratings customers actually gave on feedback
+    // (unrated feedback is ignored). Each tenant database holds only its own company's feedback.
+    var rated = db.Inquiries.Where(i => i.Type == "Feedback" && i.Rating != null);
+    var ratingCount = await rated.CountAsync();
+    decimal? ratingAverage = ratingCount == 0 ? null
+        : Math.Round((decimal)await rated.SumAsync(i => i.Rating!.Value) / ratingCount, 2, MidpointRounding.AwayFromZero);
+    return Results.Ok(new { activeProducts, customers, orders, paidSales, complaints, openComplaints, lowStock, outOfStock, ratingAverage, ratingCount });
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
 tenant.MapGet("/reports/inventory", async (
     int companyId, ITenantCrmDbContextFactory factory) =>
@@ -765,7 +779,7 @@ tenant.MapGet("/reports/inventory", async (
         Status = p.QuantityOnHand <= 0 ? "OUT OF STOCK" :
                  p.QuantityOnHand <= p.ReorderLevel ? "LOW STOCK" : "IN STOCK"
     }));
-}).RequireAuthorization(Policies.TenantAdmin);
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
 tenant.MapGet("/reports/complaints", async (
     int companyId, ITenantCrmDbContextFactory factory) =>
@@ -775,16 +789,20 @@ tenant.MapGet("/reports/complaints", async (
         .OrderByDescending(i => i.CreatedAt)
         .Select(i => new { i.ComplaintId, i.CustomerName, i.Subject, i.Status, i.CreatedAt })
         .ToListAsync());
-}).RequireAuthorization(Policies.TenantAdmin);
+}).RequireAuthorization(Policies.TenantManagerOrAdmin);
 
 tenant.MapGet("/reports/sales", async (
-    int companyId, ITenantCrmDbContextFactory factory) =>
+    int companyId, ITenantCrmDbContextFactory factory, AccessResolver resolver, System.Security.Claims.ClaimsPrincipal user) =>
 {
     await using var db = await factory.CreateAsync(companyId);
-    return Results.Ok(await db.Orders.AsNoTracking().OrderByDescending(o => o.OrderDate)
+    var scope = await CustomerScope.AuthorizedIdsAsync(db, await resolver.ResolveAsync(user));
+    return Results.Ok(await db.Orders.AsNoTracking().Where(o => scope == null || scope.Contains(o.CustomerId))
+        .OrderByDescending(o => o.OrderDate)
         .Select(o => new { o.OrderId, o.CustomerId, o.OrderDate, o.Status, o.TotalAmount, o.BranchId })
         .ToListAsync());
-}); // any tenant role: this is the order list used by the Sales screen (Staff: sales and orders)
+}); // any tenant role: the order list used by the Sales screen (Manager/Admin: full sales history; Staff: authorized customers)
+// Phase 9: overview / inventory / complaints reports are Manager or Admin ("generate reports and analytics");
+// the Admin business dashboard stays Admin-only in the desktop client.
 
 // Phase 8A: refuse to start if any /tenant or /platform route is missing its policy.
 app.AssertRouteProtection();
@@ -792,7 +810,6 @@ app.AssertRouteProtection();
 app.Run();
 
 // Records must stay at the very bottom
-public record CreateCompanyRequest(Company Company, CompanyDatabase CompanyDb);
 // Phase 8B: optional ClientRequestId = idempotency key (the desktop client always sends one).
 // Phase 8C: optional BranchId = selling branch (default MAIN).
 public record CreateOrderRequest(int CustomerId, List<CreateOrderItemRequest>? Items, Guid? ClientRequestId = null, int? BranchId = null);

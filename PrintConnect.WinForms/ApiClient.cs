@@ -64,6 +64,41 @@ namespace PrintConnect.WinForms
             TenantRole = Str(root, "tenantRole");
         }
 
+        // Phase 9: turns an unsuccessful API response into a sentence for the user. Prefers the API's own
+        // "message" (e.g. the 503 "database not available" text) and never shows raw response bodies.
+        public static async Task<string> DescribeFailureAsync(HttpResponseMessage response, string? whenUnauthorized = null)
+        {
+            var code = (int)response.StatusCode;
+            string? apiMessage = null;
+            try
+            {
+                using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("message", out var m) && m.ValueKind == JsonValueKind.String)
+                    apiMessage = m.GetString();
+            }
+            catch (JsonException) { }
+            return code switch
+            {
+                401 => whenUnauthorized ?? "Your session has expired. Please log in again.",
+                403 => apiMessage ?? "Your account does not have access to this.",
+                503 => apiMessage ?? "The CRM database is not available right now. Please try again later.",
+                >= 500 => apiMessage ?? $"The server had a problem (HTTP {code}). Please try again later.",
+                _ => apiMessage ?? $"The request failed (HTTP {code})."
+            };
+        }
+
+        // Phase 9: a readable explanation for connection-level failures (API not running, timeouts).
+        public static string Describe(Exception ex) => ex switch
+        {
+            HttpRequestException { StatusCode: null } =>
+                $"Cannot reach the CRM server at {Http.BaseAddress}. Make sure the API is running, then try again.",
+            HttpRequestException { StatusCode: { } status } =>
+                (int)status >= 500 ? $"The server had a problem (HTTP {(int)status}). Please try again later." : ex.Message,
+            TaskCanceledException => "The CRM server did not respond in time. Please try again.",
+            _ => ex.Message
+        };
+
         public static void Logout()
         {
             Http.DefaultRequestHeaders.Authorization = null;

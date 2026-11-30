@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Linq;
@@ -8,11 +8,15 @@ using System.Windows.Forms;
 
 namespace PrintConnect.WinForms;
 
-// Read-only Customers page. Data: GET tenant/{id}/customers, plus GET tenant/{id}/reports/sales
+// Customers page. Data: GET tenant/{id}/customers, plus GET tenant/{id}/reports/sales
 // (already used by the dashboard) to show each customer's real order count and paid total.
-// No create / edit / delete actions.
+// Phase 9: + New Customer (any role; a Staff member keeps access to customers they register),
+// Edit and Staff Access (Manager/Admin). Staff only receive the customers they are authorized to see.
 public sealed class CustomersForm : Form
 {
+    private readonly Button newButton = CrmTheme.Button("+  New Customer", true);
+    private readonly Button editButton = CrmTheme.Button("Edit");
+    private readonly Button accessButton = CrmTheme.Button("Staff Access…");
     private readonly DataGridView grid = new() { Dock = DockStyle.Fill };
     private readonly TextBox search = new() { PlaceholderText = "Search by name, email, phone, address or ID…" };
     private readonly Label status = new() { AutoSize = true, ForeColor = CrmTheme.Muted, Dock = DockStyle.Left };
@@ -30,7 +34,7 @@ public sealed class CustomersForm : Form
     private int S(int value) => CrmTheme.Px(this, value);
 
     private sealed record CustomerRow(int CustomerId, string Name, string Email, string Phone, string Address,
-        DateTime CustomerSince, int Orders, decimal PaidTotal);
+        DateTime CustomerSince, int Orders, decimal PaidTotal, string AssignedTo);
 
     public CustomersForm()
     {
@@ -46,7 +50,9 @@ public sealed class CustomersForm : Form
         header.Controls.Add(new Label { Text = "Customers", AutoSize = true, ForeColor = CrmTheme.Text, Font = new Font("Segoe UI", 22, FontStyle.Bold), Location = new Point(0, 0) });
         header.Controls.Add(new Label
         {
-            Text = "Read-only customer directory with order history from your tenant database.",
+            Text = Phase8Ui.IsManagerOrAdmin
+                ? "Customer records with order history. Grant Staff access per customer with Staff Access."
+                : "Customers assigned to you, with their order history.",
             AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 10), Location = new Point(S(3), S(46))
         });
 
@@ -74,8 +80,17 @@ public sealed class CustomersForm : Form
         refresh.Height = S(40);
         refresh.Margin = Padding.Empty;
         actions.Controls.Add(refresh);
-        var readOnly = new Label { Text = "Read-only view", AutoSize = true, ForeColor = CrmTheme.Muted, Font = new Font("Segoe UI", 9, FontStyle.Italic), Margin = new Padding(0, S(11), S(14), 0) };
-        actions.Controls.Add(readOnly);
+        foreach (var action in new[] { accessButton, editButton, newButton })
+        {
+            action.MinimumSize = new Size(S(112), S(40));
+            action.Height = S(40);
+            action.Margin = new Padding(0, 0, S(8), 0);
+            actions.Controls.Add(action);
+        }
+        editButton.Enabled = accessButton.Enabled = Phase8Ui.IsManagerOrAdmin;
+        newButton.Click += async (_, _) => await EditCustomerAsync(null);
+        editButton.Click += async (_, _) => { if (SelectedCustomer() is { } c) await EditCustomerAsync(c); else status.Text = "Select a customer first."; };
+        accessButton.Click += async (_, _) => { if (SelectedCustomer() is { } c) await ManageAccessAsync(c); else status.Text = "Select a customer first."; };
         toolbar.Controls.Add(actions, 1, 0);
 
         StyleGrid();
@@ -129,7 +144,7 @@ public sealed class CustomersForm : Form
         CrmTheme.Grid(grid);
         grid.BackgroundColor = CrmTheme.Panel;
         grid.DefaultCellStyle.BackColor = CrmTheme.Panel;
-        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(19, 44, 82);
+        grid.AlternatingRowsDefaultCellStyle.BackColor = CrmTheme.AltRow;
         grid.ColumnHeadersDefaultCellStyle.BackColor = CrmTheme.Panel;
         grid.ColumnHeadersDefaultCellStyle.SelectionBackColor = CrmTheme.Panel;
         grid.ColumnHeadersDefaultCellStyle.ForeColor = CrmTheme.Muted;
@@ -166,6 +181,7 @@ public sealed class CustomersForm : Form
         Col("Phone", "Phone", 12, 110);
         Col("Address", "Address", 22, 170);
         Col("CustomerSince", "Customer Since", 12, 118, DataGridViewContentAlignment.MiddleLeft, "MMM d, yyyy");
+        Col("AssignedTo", "Staff Access", 14, 120);
         Col("Orders", "Orders", 7, 70, right, "N0");
         Col("PaidTotal", "Paid Total", 12, 120, right, "₱#,##0.00");
         if (grid.Columns.Contains("Name")) grid.Columns["Name"]!.DefaultCellStyle.Font = new Font("Segoe UI Semibold", 10);
@@ -237,7 +253,7 @@ public sealed class CustomersForm : Form
                 int id = Int(c, "customerId");
                 return new CustomerRow(id, Str(c, "customerName"), Str(c, "emailAddress"), Str(c, "phoneNumber"), Str(c, "address"),
                     DateTime.TryParse(Str(c, "createdAt"), out var since) ? since : DateTime.MinValue,
-                    orderCounts.GetValueOrDefault(id), paidTotals.GetValueOrDefault(id));
+                    orderCounts.GetValueOrDefault(id), paidTotals.GetValueOrDefault(id), Str(c, "assignedTo"));
             }).OrderBy(c => c.CustomerId).ToList();
 
             loadedOnce = true;
@@ -278,9 +294,74 @@ public sealed class CustomersForm : Form
         grid.DataSource = shown;
         countLabel.Text = $"Showing {shown.Count:N0} of {all.Count:N0} records";
         if (!loadedOnce) return;
-        if (all.Count == 0) SetState("No customers yet.\nCustomers appear here once they are added to the tenant database.");
+        if (all.Count == 0) SetState(Phase8Ui.IsManagerOrAdmin
+            ? "No customers yet.\nUse + New Customer to add the first record."
+            : "No customers are assigned to you yet.\nRegister a walk-in customer with + New Customer, or ask a Manager for access.");
         else if (shown.Count == 0) SetState("No customers match the current search and filters.\nPress Reset Filters to show all customers.");
         else SetState(null);
+    }
+
+    private CustomerRow? SelectedCustomer() => grid.CurrentRow?.DataBoundItem as CustomerRow;
+
+    // Create (any role) or edit (Manager/Admin) a customer record. The API validates and enforces the role.
+    private async Task EditCustomerAsync(CustomerRow? existing)
+    {
+        var name = new TextBox { Text = existing?.Name ?? "", MaxLength = 150 };
+        var email = new TextBox { Text = existing?.Email ?? "", MaxLength = 150 };
+        var phone = new TextBox { Text = existing?.Phone ?? "", MaxLength = 50 };
+        var address = new TextBox { Text = existing?.Address ?? "", MaxLength = 300 };
+        var fields = new List<(string, Control)> { ("Customer name", name), ("Email", email), ("Phone", phone), ("Address", address) };
+        if (existing is null && !Phase8Ui.IsManagerOrAdmin)
+            fields.Add(("Access", new Label { Text = "You will be able to view and sell to this customer. A Manager can grant access to others.", AutoSize = true, ForeColor = CrmTheme.Muted }));
+        if (!Phase8Ui.ShowEditor(this, existing is null ? "New Customer" : $"Edit Customer #{existing.CustomerId}",
+                () => name.Text.Trim().Length == 0 ? "Customer name is required." : null, fields.ToArray())) return;
+        var payload = new { customerName = name.Text.Trim(), emailAddress = email.Text.Trim(), phoneNumber = phone.Text.Trim(), address = address.Text.Trim() };
+        var prefix = $"tenant/{ApiClient.CompanyId}/";
+        var result = existing is null
+            ? await Phase8Ui.SendAsync(System.Net.Http.HttpMethod.Post, prefix + "customers", payload)
+            : await Phase8Ui.SendAsync(System.Net.Http.HttpMethod.Put, prefix + $"customers/{existing.CustomerId}", payload);
+        status.Text = (result.Ok ? "✓  " : "⚠  ") + result.Message;
+        if (!result.Ok) { MessageBox.Show(this, result.Message, "Customer", MessageBoxButtons.OK, MessageBoxIcon.Warning); return; }
+        await LoadAsync();
+    }
+
+    // Manager/Admin: grant or remove a team member's access to one customer record.
+    private async Task ManageAccessAsync(CustomerRow customer)
+    {
+        var prefix = $"tenant/{ApiClient.CompanyId}/";
+        try
+        {
+            var members = (await Phase8Ui.GetArrayAsync(prefix + "team"))
+                .Where(m => Phase8Ui.Bool(m, "isActive") && Phase8Ui.Str(m, "role") == "Staff")
+                .Select(m => new CrmPage.MemberChoice(Phase8Ui.Str(m, "userId"), Phase8Ui.Str(m, "displayName"), "Staff")).ToArray();
+            var current = await Phase8Ui.GetArrayAsync(prefix + $"customers/{customer.CustomerId}/assignments");
+            var holders = current.Select(a => Phase8Ui.Str(a, "userId")).ToHashSet();
+            var info = new Label
+            {
+                AutoSize = true, ForeColor = CrmTheme.Muted,
+                Text = current.Length == 0 ? "No Staff member has access yet." :
+                    "Current access: " + string.Join(", ", current.Select(a => $"{Phase8Ui.Str(a, "userName")} ({Phase8Ui.Str(a, "source")})"))
+            };
+            var member = new ComboBox();
+            CrmTheme.StyleDropDown(member, "Choose a Staff member");
+            member.Items.AddRange(members);
+            if (members.Length > 0) member.SelectedIndex = 0;
+            var action = new ComboBox();
+            CrmTheme.StyleDropDown(action);
+            action.Items.AddRange(new object[] { "Grant access", "Remove access" });
+            action.SelectedIndex = 0;
+            if (!Phase8Ui.ShowEditor(this, $"Staff Access: {customer.Name}", () => member.SelectedItem is null ? "Choose a Staff member." : null,
+                    ("Customer", info), ("Staff member", member), ("Action", action))) return;
+            var chosen = (CrmPage.MemberChoice)member.SelectedItem!;
+            var result = action.SelectedIndex == 0
+                ? await Phase8Ui.SendAsync(System.Net.Http.HttpMethod.Post, prefix + $"customers/{customer.CustomerId}/assignments", new { userId = chosen.UserId })
+                : holders.Contains(chosen.UserId)
+                    ? await Phase8Ui.SendAsync(System.Net.Http.HttpMethod.Delete, prefix + $"customers/{customer.CustomerId}/assignments/{Uri.EscapeDataString(chosen.UserId)}")
+                    : new Phase8Ui.ApiResult(false, 404, "{\"message\":\"That Staff member has no direct access to remove.\"}");
+            status.Text = (result.Ok ? "✓  " : "⚠  ") + result.Message;
+            if (result.Ok) await LoadAsync();
+        }
+        catch (Exception ex) { status.Text = "⚠  " + ex.Message; }
     }
 
     private void SetStat(string key, string text) { if (stats.TryGetValue(key, out var l)) l.Text = text; }

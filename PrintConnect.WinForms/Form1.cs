@@ -28,7 +28,12 @@ namespace PrintConnect.WinForms
         private ComboBox statusFilter = null!;
         private DateRangeFilter dateFilter = null!;
 
-        private sealed record InquiryRow(int InquiryId, string Customer, string Subject, string Type, string Status, DateTime Date, string Email, string Message);
+        private sealed record InquiryRow(int InquiryId, string Customer, string Subject, string Type, string Rating, string Status, DateTime Date, string Email, string Message);
+
+        // Phase 10: optional 1-5 star rating, shown only for Feedback.
+        private readonly StarRating rating = new() { Dock = DockStyle.Top, Margin = new Padding(0, 0, 6, 0) };
+        private Label ratingCaption = null!;
+        internal static bool IsFeedback(string? type) => string.Equals(type, "Feedback", StringComparison.OrdinalIgnoreCase);
 
         private int S(int value) => CrmTheme.Px(this, value);
 
@@ -93,6 +98,19 @@ namespace PrintConnect.WinForms
             comboBox1.Margin = new Padding(0, 0, S(6), 0);
             fields.Controls.Add(comboBox1);
 
+            // Phase 10: optional customer rating (only meaningful for feedback).
+            ratingCaption = Caption("CUSTOMER RATING (OPTIONAL)");
+            Span(ratingCaption);
+            Span(rating);
+            void SyncRating()
+            {
+                bool feedback = IsFeedback(comboBox1.Text);
+                ratingCaption.Visible = rating.Visible = feedback;
+                if (!feedback) rating.Value = null;
+            }
+            comboBox1.SelectedIndexChanged += (_, _) => SyncRating();
+            SyncRating();
+
             Span(Caption("MESSAGE *"));
             textBox4.Multiline = true;
             textBox4.AcceptsReturn = true;
@@ -139,7 +157,7 @@ namespace PrintConnect.WinForms
             recentGrid.RowTemplate.Height = S(44);
             recentGrid.DataBindingComplete += (_, _) => TidyRecentColumns();
             // Narrow card: drop ID, then Type, before the Date column would be cut off.
-            CrmTheme.AutoHideColumns(recentGrid, "InquiryId", "Type");
+            CrmTheme.AutoHideColumns(recentGrid, "InquiryId", "Type", "Rating");
             recentGrid.CellPainting += (_, e) =>
             {
                 if (e.RowIndex >= 0 && e.ColumnIndex >= 0 && recentGrid.Columns[e.ColumnIndex].DataPropertyName == "Status")
@@ -198,13 +216,8 @@ namespace PrintConnect.WinForms
         private static void StyleButton(Button button, bool primary)
         {
             int Px(int v) => CrmTheme.Px(button, v);
-            button.FlatStyle = FlatStyle.Flat;
-            button.FlatAppearance.BorderSize = 0;
-            button.BackColor = primary ? CrmTheme.Accent : CrmTheme.Header;
-            button.FlatAppearance.MouseOverBackColor = primary ? Color.FromArgb(59, 158, 255) : CrmTheme.Hover;
-            button.FlatAppearance.MouseDownBackColor = primary ? Color.FromArgb(14, 110, 215) : CrmTheme.Border;
-            button.ForeColor = Color.White;
-            button.Font = new Font("Segoe UI", primary ? 11 : 10, FontStyle.Bold);
+            CrmTheme.StyleButton(button, primary ? CrmTheme.ButtonKind.Primary : CrmTheme.ButtonKind.Secondary);
+            button.Font = new Font("Segoe UI Semibold", primary ? 11 : 10);
             button.Size = primary ? new Size(Px(200), Px(44)) : new Size(Px(180), Px(40));
             button.Margin = new Padding(0, 0, Px(10), Px(8));
             button.Cursor = Cursors.Hand;
@@ -262,7 +275,8 @@ namespace PrintConnect.WinForms
                     subject = textBox3.Text,
                     message = textBox4.Text,
                     type = comboBox1.Text,
-                    status = "Open"
+                    status = "Open",
+                    rating = IsFeedback(comboBox1.Text) ? rating.Value : null   // Phase 10: unrated feedback stays null
                 };
 
                 var path = string.Equals(comboBox1.Text, "Complaint", StringComparison.OrdinalIgnoreCase)
@@ -276,6 +290,7 @@ namespace PrintConnect.WinForms
                     MessageBox.Show("Inquiry submitted successfully!", "Success", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     textBox1.Clear(); textBox2.Clear(); textBox3.Clear(); textBox4.Clear();
                     comboBox1.SelectedIndex = -1;
+                    rating.Value = null;
                     ShowFormMessage(string.Equals(submittedType, "Complaint", StringComparison.OrdinalIgnoreCase)
                         ? "✓  Complaint submitted. It is listed in Complaints Management."
                         : $"✓  {submittedType} submitted successfully.", CrmTheme.Success);
@@ -283,8 +298,9 @@ namespace PrintConnect.WinForms
                 }
                 else
                 {
-                    ShowFormMessage("✕  Submission failed: " + response.StatusCode, CrmTheme.Danger);
-                    MessageBox.Show("Error: " + response.StatusCode, "Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    var reason = await ApiClient.DescribeFailureAsync(response);
+                    ShowFormMessage("✕  Submission failed: " + reason, CrmTheme.Danger);
+                    MessageBox.Show(reason, "Not submitted", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 }
             }
             catch (Exception ex)
@@ -339,7 +355,8 @@ namespace PrintConnect.WinForms
                 response.EnsureSuccessStatusCode();
                 using var doc = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
                 recentRows = doc.RootElement.EnumerateArray().Select(x => new InquiryRow(
-                    Int(x, "inquiryId"), Str(x, "customerName"), Str(x, "subject"), Str(x, "type"), Str(x, "status"),
+                    Int(x, "inquiryId"), Str(x, "customerName"), Str(x, "subject"), Str(x, "type"),
+                    StarRating.Stars(x.TryGetProperty("rating", out var r) && r.TryGetInt32(out var stars) ? stars : null), Str(x, "status"),
                     DateTime.TryParse(Str(x, "createdAt"), out var d) ? d : DateTime.MinValue,
                     Str(x, "emailAddress"), Str(x, "message"))).ToList();
                 recentLoaded = true;
@@ -392,6 +409,7 @@ namespace PrintConnect.WinForms
             Col("Customer", "Customer", 24, 140);
             Col("Subject", "Subject", 32, 160);
             Col("Type", "Type", 10, 80);
+            Col("Rating", "Rating", 11, 86);   // Phase 10: stars for rated feedback; blank when unrated
             Col("Status", "Status", 12, 108);
             Col("Date", "Date", 14, 118);
             foreach (var hidden in new[] { "Email", "Message" })
@@ -401,7 +419,13 @@ namespace PrintConnect.WinForms
             if (recentGrid.Columns.Contains("Subject"))
             {
                 recentGrid.Columns["Subject"]!.DefaultCellStyle.Font = new Font("Segoe UI", 10.5f);
-                recentGrid.Columns["Subject"]!.DefaultCellStyle.ForeColor = Color.FromArgb(226, 232, 240);
+                recentGrid.Columns["Subject"]!.DefaultCellStyle.ForeColor = CrmTheme.Text;
+            }
+            if (recentGrid.Columns.Contains("Rating"))
+            {
+                recentGrid.Columns["Rating"]!.DefaultCellStyle.ForeColor = StarRating.StarColor;
+                recentGrid.Columns["Rating"]!.DefaultCellStyle.SelectionForeColor = StarRating.StarColor;
+                recentGrid.Columns["Rating"]!.DefaultCellStyle.Font = new Font("Segoe UI Symbol", 10f);
             }
             if (recentGrid.Columns.Contains("Date")) recentGrid.Columns["Date"]!.DefaultCellStyle.ForeColor = CrmTheme.Muted;
         }

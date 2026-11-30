@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 using PrintConnect.infrastructure.Data;
 
 namespace Printcconnect.api.Security;
@@ -13,6 +14,7 @@ public sealed record CallerAccess(
     string? Email,
     bool UserFound,
     bool LockedOut,
+    bool SessionRevoked,
     IReadOnlyList<string> Roles,
     int? CompanyId,
     string? CompanyName,
@@ -21,7 +23,7 @@ public sealed record CallerAccess(
     bool CompanyDatabaseActive,
     string? DisplayName)
 {
-    public bool IsSuperAdmin => UserFound && !LockedOut && Roles.Contains(AppRoles.SuperAdmin);
+    public bool IsSuperAdmin => UserFound && !LockedOut && !SessionRevoked && Roles.Contains(AppRoles.SuperAdmin);
 
     public string? TenantRole
     {
@@ -37,6 +39,7 @@ public sealed record CallerAccess(
     {
         if (!UserFound) return "unknown user";
         if (LockedOut) return "account deactivated or locked";
+        if (SessionRevoked) return "session expired. Sign in again";
         if (Roles.Contains(AppRoles.SuperAdmin)) return "platform accounts cannot access tenant data";
         if (CompanyId is null) return "no company membership";
         if (!MembershipActive) return "company membership inactive";
@@ -48,7 +51,8 @@ public sealed record CallerAccess(
     }
 }
 
-public sealed class AccessResolver(MasterCrmDbContext db, UserManager<IdentityUser> users)
+public sealed class AccessResolver(MasterCrmDbContext db, UserManager<IdentityUser> users,
+    IOptions<IdentityOptions> identityOptions)
 {
     private CallerAccess? _cached; // scoped service => cached for one HTTP request only
 
@@ -59,9 +63,11 @@ public sealed class AccessResolver(MasterCrmDbContext db, UserManager<IdentityUs
         var userId = principal.FindFirstValue(ClaimTypes.NameIdentifier);
         var user = string.IsNullOrEmpty(userId) ? null : await users.FindByIdAsync(userId);
         if (user is null)
-            return _cached = new CallerAccess(userId, null, false, false, [], null, null, false, false, false, null);
+            return _cached = new CallerAccess(userId, null, false, false, true, [], null, null, false, false, false, null);
 
         var lockedOut = await users.IsLockedOutAsync(user);
+        var stamp = principal.FindFirstValue(identityOptions.Value.ClaimsIdentity.SecurityStampClaimType);
+        var sessionRevoked = string.IsNullOrEmpty(stamp) || !string.Equals(stamp, user.SecurityStamp, StringComparison.Ordinal);
         var roles = (await users.GetRolesAsync(user)).ToList();
 
         var membership = await db.CompanyUsers.AsNoTracking()
@@ -78,7 +84,7 @@ public sealed class AccessResolver(MasterCrmDbContext db, UserManager<IdentityUs
             await db.CompanyDatabases.AsNoTracking().AnyAsync(x => x.CompanyId == membership.CompanyId && x.IsActive);
 
         return _cached = new CallerAccess(
-            user.Id, user.Email, true, lockedOut, roles,
+            user.Id, user.Email, true, lockedOut, sessionRevoked, roles,
             membership?.CompanyId, membership?.CompanyName,
             membership?.IsActive ?? false, membership?.CompanyActive ?? false, dbActive,
             membership?.DisplayName);

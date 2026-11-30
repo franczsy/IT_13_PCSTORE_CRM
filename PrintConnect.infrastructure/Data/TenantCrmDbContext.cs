@@ -28,10 +28,16 @@ namespace PrintConnect.infrastructure.Data
         public DbSet<ReturnDisposition> ReturnDispositions => Set<ReturnDisposition>();     // Phase 8D
         public DbSet<OrderItemReturnBalance> OrderItemReturnBalances => Set<OrderItemReturnBalance>(); // Phase 8D
         public DbSet<OrderStatusHistory> OrderStatusHistory => Set<OrderStatusHistory>();   // Phase 8D
+        public DbSet<CustomerAssignment> CustomerAssignments => Set<CustomerAssignment>();  // Phase 9
+        public DbSet<Lead> Leads => Set<Lead>();                                            // Phase 9
+        public DbSet<FollowUp> FollowUps => Set<FollowUp>();                                // Phase 9
+        public DbSet<Promotion> Promotions => Set<Promotion>();                             // Phase 9
+        public DbSet<BusinessSetting> BusinessSettings => Set<BusinessSetting>();           // Phase 9
 
         protected override void OnModelCreating(ModelBuilder builder)
         {
             base.OnModelCreating(builder);
+            ConfigurePhase9(builder);
 
             // Product Configuration
             builder.Entity<Product>(entity =>
@@ -53,6 +59,8 @@ namespace PrintConnect.infrastructure.Data
                 entity.Property(x => x.Subject).HasMaxLength(200).IsRequired();
                 entity.Property(x => x.Type).HasMaxLength(50).IsRequired();
                 entity.Property(x => x.Status).HasMaxLength(50).IsRequired();
+                // Phase 10: optional customer rating (Feedback only, enforced by the API).
+                entity.ToTable(t => t.HasCheckConstraint("CK_Inquiries_Rating", "[Rating] IS NULL OR ([Rating] >= 1 AND [Rating] <= 5)"));
             });
 
             // Separate complaint table. Migrated records remember their original InquiryId.
@@ -63,6 +71,7 @@ namespace PrintConnect.infrastructure.Data
                 entity.Property(x => x.CustomerName).HasMaxLength(100).IsRequired();
                 entity.Property(x => x.Subject).HasMaxLength(200).IsRequired();
                 entity.Property(x => x.Status).HasMaxLength(50).IsRequired();
+                entity.Property(x => x.UpdatedByName).HasMaxLength(256);   // Phase 10
                 entity.HasIndex(x => x.LegacyInquiryId).IsUnique().HasFilter("[LegacyInquiryId] IS NOT NULL");
             });
 
@@ -335,6 +344,126 @@ namespace PrintConnect.infrastructure.Data
                 entity.HasIndex(x => x.OrderId);
                 entity.HasOne<Order>().WithMany().HasForeignKey(x => x.OrderId).OnDelete(DeleteBehavior.Restrict);
                 entity.ToTable(t => t.HasTrigger("TR_OrderStatusHistory_AppendOnly"));
+            });
+        }
+
+        // ---------- Phase 9: customer assignments, leads, follow-ups, promotions, business settings ----------
+        // New tables only. Customers / Orders are referenced with Restrict so CRM rows can never delete history.
+        private static void ConfigurePhase9(ModelBuilder builder)
+        {
+            static string In(params string[] values) => string.Join(",", values.Select(v => $"'{v}'"));
+
+            builder.Entity<CustomerAssignment>(entity =>
+            {
+                entity.HasKey(x => x.CustomerAssignmentId);
+                entity.Property(x => x.UserId).HasMaxLength(450).IsRequired();
+                entity.Property(x => x.UserName).HasMaxLength(256).IsRequired();
+                entity.Property(x => x.Source).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.IsActive).HasDefaultValue(true);
+                entity.Property(x => x.AssignedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.AssignedByUserId).HasMaxLength(450);
+                entity.Property(x => x.AssignedByName).HasMaxLength(256);
+                entity.Property(x => x.RevokedByName).HasMaxLength(256);
+                // One active assignment per (customer, user); revoked rows stay as history.
+                entity.HasIndex(x => new { x.CustomerId, x.UserId }).IsUnique().HasFilter("[IsActive] = 1")
+                      .HasDatabaseName("UX_CustomerAssignments_Active");
+                entity.HasIndex(x => new { x.UserId, x.IsActive });
+                entity.HasOne(x => x.Customer).WithMany().HasForeignKey(x => x.CustomerId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t => t.HasCheckConstraint("CK_CustomerAssignments_Source", $"[Source] IN ({In(CustomerAssignmentSources.All)})"));
+            });
+
+            builder.Entity<Lead>(entity =>
+            {
+                entity.HasKey(x => x.LeadId);
+                entity.Property(x => x.ContactName).HasMaxLength(150).IsRequired();
+                entity.Property(x => x.EmailAddress).HasMaxLength(150);
+                entity.Property(x => x.PhoneNumber).HasMaxLength(50);
+                entity.Property(x => x.Source).HasMaxLength(50).IsRequired();
+                entity.Property(x => x.Interest).HasMaxLength(300).IsRequired();
+                entity.Property(x => x.Stage).HasMaxLength(20).IsRequired();
+                entity.Property(x => x.EstimatedValue).HasPrecision(18, 2);
+                entity.Property(x => x.Notes).HasMaxLength(1000);
+                entity.Property(x => x.AssignedToUserId).HasMaxLength(450);
+                entity.Property(x => x.AssignedToName).HasMaxLength(256);
+                entity.Property(x => x.CreatedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.CreatedByUserId).HasMaxLength(450);
+                entity.Property(x => x.CreatedByName).HasMaxLength(256);
+                entity.Property(x => x.UpdatedByUserId).HasMaxLength(450);
+                entity.Property(x => x.UpdatedByName).HasMaxLength(256);
+                entity.HasIndex(x => new { x.AssignedToUserId, x.Stage });
+                entity.HasIndex(x => x.CustomerId);
+                entity.HasOne(x => x.Customer).WithMany().HasForeignKey(x => x.CustomerId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_Leads_Stage", $"[Stage] IN ({In(LeadStages.All)})");
+                    t.HasCheckConstraint("CK_Leads_EstimatedValue", "[EstimatedValue] IS NULL OR [EstimatedValue] >= 0");
+                });
+            });
+
+            builder.Entity<FollowUp>(entity =>
+            {
+                entity.HasKey(x => x.FollowUpId);
+                entity.Property(x => x.FollowUpType).HasMaxLength(20).IsRequired();
+                entity.Property(x => x.Subject).HasMaxLength(200).IsRequired();
+                entity.Property(x => x.Notes).HasMaxLength(1000);
+                entity.Property(x => x.Status).HasMaxLength(20).IsRequired();
+                entity.Property(x => x.Outcome).HasMaxLength(500);
+                entity.Property(x => x.AssignedToUserId).HasMaxLength(450).IsRequired();
+                entity.Property(x => x.AssignedToName).HasMaxLength(256).IsRequired();
+                entity.Property(x => x.CreatedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.CreatedByUserId).HasMaxLength(450);
+                entity.Property(x => x.CreatedByName).HasMaxLength(256);
+                entity.Property(x => x.CompletedByUserId).HasMaxLength(450);
+                entity.Property(x => x.CompletedByName).HasMaxLength(256);
+                entity.HasIndex(x => new { x.AssignedToUserId, x.Status, x.DueAt });
+                entity.HasIndex(x => x.CustomerId);
+                entity.HasIndex(x => x.LeadId);
+                entity.HasIndex(x => x.PromotionId);
+                entity.HasOne(x => x.Lead).WithMany().HasForeignKey(x => x.LeadId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne(x => x.Customer).WithMany().HasForeignKey(x => x.CustomerId).OnDelete(DeleteBehavior.Restrict);
+                entity.HasOne(x => x.Promotion).WithMany().HasForeignKey(x => x.PromotionId).OnDelete(DeleteBehavior.Restrict);
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_FollowUps_Status", $"[Status] IN ({In(FollowUpStatuses.All)})");
+                    t.HasCheckConstraint("CK_FollowUps_Type", $"[FollowUpType] IN ({In(FollowUpTypes.All)})");
+                });
+            });
+
+            builder.Entity<Promotion>(entity =>
+            {
+                entity.HasKey(x => x.PromotionId);
+                entity.Property(x => x.PromotionCode).HasMaxLength(30).IsRequired();
+                entity.Property(x => x.Name).HasMaxLength(150).IsRequired();
+                entity.Property(x => x.PromotionType).HasMaxLength(40).IsRequired();
+                entity.Property(x => x.Description).HasMaxLength(1000);
+                entity.Property(x => x.DiscountPercent).HasPrecision(5, 2);
+                entity.Property(x => x.DiscountAmount).HasPrecision(18, 2);
+                entity.Property(x => x.Status).HasMaxLength(20).IsRequired();
+                entity.Property(x => x.StartDate).HasColumnType("date");
+                entity.Property(x => x.EndDate).HasColumnType("date");
+                entity.Property(x => x.CreatedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.CreatedByUserId).HasMaxLength(450);
+                entity.Property(x => x.CreatedByName).HasMaxLength(256);
+                entity.Property(x => x.UpdatedByName).HasMaxLength(256);
+                entity.HasIndex(x => x.PromotionCode).IsUnique();
+                entity.ToTable(t =>
+                {
+                    t.HasCheckConstraint("CK_Promotions_Type", $"[PromotionType] IN ({In(PromotionTypes.All)})");
+                    t.HasCheckConstraint("CK_Promotions_Status", $"[Status] IN ({In(PromotionStatuses.All)})");
+                    t.HasCheckConstraint("CK_Promotions_Dates", "[EndDate] >= [StartDate]");
+                    t.HasCheckConstraint("CK_Promotions_Discount",
+                        "([DiscountPercent] IS NULL OR ([DiscountPercent] > 0 AND [DiscountPercent] <= 100)) AND ([DiscountAmount] IS NULL OR [DiscountAmount] >= 0)");
+                });
+            });
+
+            builder.Entity<BusinessSetting>(entity =>
+            {
+                entity.HasKey(x => x.SettingKey);
+                entity.Property(x => x.SettingKey).HasMaxLength(100);
+                entity.Property(x => x.SettingValue).HasMaxLength(2000).IsRequired();
+                entity.Property(x => x.UpdatedAt).HasDefaultValueSql("SYSUTCDATETIME()");
+                entity.Property(x => x.UpdatedByUserId).HasMaxLength(450);
+                entity.Property(x => x.UpdatedByName).HasMaxLength(256);
             });
         }
     }

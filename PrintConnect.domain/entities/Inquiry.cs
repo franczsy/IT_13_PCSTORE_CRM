@@ -15,5 +15,8 @@
         public string Status { get; set; } = "Open";
 
         public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+        // Phase 10: optional 1-5 star rating, only on Feedback. NULL for every older record (left unrated).
+        public int? Rating { get; set; }
     }
 }

@@ -53,25 +53,27 @@ public sealed class ReturnsForm : Form
 
         var outer = new Panel { Dock = DockStyle.Fill, Padding = new Padding(S(24), S(16), S(24), S(12)), BackColor = CrmTheme.Background };
         var header = PageHeader(this, "Returns & Rejections",
-            "Returned goods are received and inspected first; only a Manager decision puts them back on sale or into quarantine.");
+            "Receive and inspect returned goods. A Manager or Admin decides whether to restock or quarantine them.");
 
-        var grid = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = CrmTheme.Background };
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 44));
-        grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 56));
-        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
-        grid.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+        var subtitle = (Label)header.Controls[1];
+        header.ClientSizeChanged += (_, _) =>
+        {
+            subtitle.MaximumSize = new Size(Math.Max(1, header.ClientSize.Width - S(6)), 0);
+            header.Height = Math.Max(S(76), subtitle.Bottom + S(8));
+        };
 
+        var viewport = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
+        var grid = new TableLayoutPanel { Dock = DockStyle.Top, BackColor = CrmTheme.Background };
+        viewport.Controls.Add(grid);
         // 1. Find order
         var c1 = GridCard(this, "1. Find order");
         (orderGrid, orderState) = (c1.Grid, c1.State);
-        var searchRow = new FlowLayoutPanel { Dock = DockStyle.Top, Height = S(50), WrapContents = false, BackColor = CrmTheme.Panel };
-        var searchBox = new SearchField(orderSearch) { Width = S(300), Margin = new Padding(0, S(4), S(8), 0) };
-        searchRow.Controls.Add(searchBox); searchRow.Controls.Add(searchButton);
+        var searchRow = new TableLayoutPanel { Dock = DockStyle.Top, Height = S(53), ColumnCount = 2, RowCount = 1, BackColor = CrmTheme.Panel };
+        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        searchRow.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        searchRow.Controls.Add(new SearchField(orderSearch) { Dock = DockStyle.Fill, Margin = new Padding(0, S(4), S(8), S(8)) }, 0, 0);
+        searchRow.Controls.Add(searchButton, 1, 0);
         AddAbove(c1.Card, searchRow);
-        // Multi-line summaries: fixed height, wrapped text.
-        orderSummary.AutoSize = false; orderSummary.Height = S(66);
-        returnSummary.AutoSize = false; returnSummary.Height = S(48);
-
         // 2. Order details
         var c2 = GridCard(this, "2. Order details");
         (lineGrid, lineState) = (c2.Grid, c2.State);
@@ -96,14 +98,50 @@ public sealed class ReturnsForm : Form
         AddAbove(c4.Card, returnSummary);
         AddBelow(c4.Card, Toolbar(receiveButton, inspectButton, decideButton, cancelReturnButton));
 
-        foreach (var c in new[] { c1.Card, c2.Card, c3.Card, c4.Card }) c.Margin = new Padding(S(6));
-        grid.Controls.Add(c1.Card, 0, 0); grid.Controls.Add(c2.Card, 0, 1);
-        grid.Controls.Add(c3.Card, 1, 0); grid.Controls.Add(c4.Card, 1, 1);
+        var cards = new[] { c1.Card, c2.Card, c3.Card, c4.Card };
+        foreach (var card in cards) card.Margin = new Padding(S(6));
+        WrapSummary(c2.Card, orderSummary);
+        WrapSummary(c4.Card, returnSummary);
+        ConfigureGrid(orderGrid, "Order #", "Customer", "Branch", "Status", "Total (PHP)", "Date");
+        ConfigureGrid(lineGrid, "Line", "Product", "Sold", "Deducted", "Claimed", "Eligible", "Unit price");
+        ConfigureGrid(returnGrid, "ID", "Return #", "Order #", "Status", "Type", "Customer", "Sold at", "Received at", "Requested", "By");
+        ConfigureGrid(detailGrid, "InspectionId", "ItemId", "Product", "Qty", "Condition", "Disposition", "Inspected by", "Decided by");
 
-        outer.Controls.Add(grid);
+        bool? twoColumns = null;
+        void ArrangeCards()
+        {
+            // Reserve room for the scroll bar so reflow stays stable when it appears.
+            bool wide = viewport.ClientSize.Width >= S(1040);
+            if (twoColumns != wide)
+            {
+                twoColumns = wide;
+                grid.SuspendLayout();
+                grid.Controls.Clear();
+                grid.ColumnStyles.Clear();
+                grid.RowStyles.Clear();
+                grid.ColumnCount = wide ? 2 : 1;
+                grid.RowCount = wide ? 2 : 4;
+                for (int col = 0; col < grid.ColumnCount; col++)
+                    grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f / grid.ColumnCount));
+                for (int row = 0; row < grid.RowCount; row++)
+                    grid.RowStyles.Add(new RowStyle(SizeType.Percent, 100f / grid.RowCount));
+                for (int i = 0; i < cards.Length; i++)
+                    grid.Controls.Add(cards[i], wide ? i / 2 : 0, wide ? i % 2 : i);
+                grid.ResumeLayout();
+            }
+            int minHeight = S(wide ? 740 : 1360);
+            grid.Height = Math.Max(viewport.ClientSize.Height, minHeight);
+            if (grid.Height > viewport.ClientSize.Height)
+                grid.Padding = new Padding(0, 0, SystemInformation.VerticalScrollBarWidth, 0);
+            else
+                grid.Padding = Padding.Empty;
+        }
+
+        viewport.SizeChanged += (_, _) => ArrangeCards();
+        outer.Controls.Add(viewport);
         outer.Controls.Add(message);
         outer.Controls.Add(header);
-        Controls.Add(outer);
+        ArrangeCards();        Controls.Add(outer);
 
         StatusPills(orderGrid, "Status", OrderColor);
         StatusPills(returnGrid, "Status", ReturnColor);
@@ -118,6 +156,7 @@ public sealed class ReturnsForm : Form
         orderSearch.KeyDown += async (_, e) => { if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; await SearchOrdersAsync(); } };
         orderGrid.SelectionChanged += async (_, _) => await LoadOrderAsync();
         returnGrid.SelectionChanged += (_, _) => ShowReturnDetail();
+        detailGrid.CurrentCellChanged += (_, _) => UpdateReturnButtons();
         statusFilter.SelectedIndexChanged += async (_, _) => await LoadReturnsAsync();
         refreshButton.Click += async (_, _) => await LoadReturnsAsync();
         deliverButton.Click += async (_, _) => await OrderActionAsync("deliver", "Mark this order as delivered / handed over to the customer?");
@@ -144,9 +183,46 @@ public sealed class ReturnsForm : Form
     }
     private FlowLayoutPanel Toolbar(params Button[] buttons)
     {
-        var bar = new FlowLayoutPanel { Height = S(52), WrapContents = false, AutoScroll = true, BackColor = CrmTheme.Panel, Padding = new Padding(0, S(6), 0, 0) };
+        var bar = new FlowLayoutPanel
+        {
+            AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true,
+            BackColor = CrmTheme.Panel, Padding = new Padding(0, S(6), 0, 0)
+        };
         foreach (var b in buttons) bar.Controls.Add(b);
         return bar;
+    }
+
+    private void ConfigureGrid(DataGridView table, params string[] columns)
+    {
+        table.AutoGenerateColumns = false;
+        table.ScrollBars = ScrollBars.Horizontal;
+        foreach (var name in columns)
+        {
+            int width = S(name switch
+            {
+                "Product" => 180,
+                "Disposition" => 160,
+                "Date" or "Requested" or "Type" => 145,
+                "Status" or "Customer" => 135,
+                "Return #" => 125,
+                "Total (PHP)" => 105,
+                "Order #" or "Branch" => 75,
+                "Line" or "Sold" or "Qty" or "Deducted" or "Claimed" or "Eligible" => 65,
+                _ => 95
+            });
+            table.Columns.Add(new DataGridViewTextBoxColumn
+            {
+                Name = name, HeaderText = name, DataPropertyName = name,
+                Visible = name is not ("ID" or "InspectionId" or "ItemId"),
+                Width = width, MinimumWidth = width
+            });
+        }
+    }
+
+    private static void WrapSummary(Control card, Label summary)
+    {
+        card.SizeChanged += (_, _) =>
+            summary.MaximumSize = new Size(Math.Max(1, card.ClientSize.Width - card.Padding.Horizontal), 0);
     }
 
     private void Info(string text, bool error = false)
@@ -184,12 +260,15 @@ public sealed class ReturnsForm : Form
     private static string Local(string iso) => DateTime.TryParse(iso, out var d) ? d.ToLocalTime().ToString("MMM d, yyyy h:mm tt") : iso;
 
     // ------------------------------------------------------------ 1. orders
+    private int searchSequence;
     private async Task SearchOrdersAsync()
     {
+        int sequence = ++searchSequence;
         try
         {
             SetState(orderState, "Searching…");
             var rows = await GetArrayAsync(Prefix + "orders/lookup?take=100&term=" + Uri.EscapeDataString(orderSearch.Text.Trim()));
+            if (IsDisposed || sequence != searchSequence) return;
             var table = new DataTable();
             foreach (var c in new[] { "Order #", "Date", "Customer", "Branch", "Status", "Total (PHP)" }) table.Columns.Add(c);
             foreach (var o in rows)
@@ -198,7 +277,8 @@ public sealed class ReturnsForm : Form
             orderGrid.DataSource = table;
             SetState(orderState, rows.Length == 0 ? "No orders match." : null);
         }
-        catch (Exception ex) { SetState(orderState, "Orders could not be loaded.\n" + ex.Message, true); }
+        catch (Exception ex) when (!IsDisposed && sequence == searchSequence) { SetState(orderState, "Orders could not be loaded.\n" + ex.Message, true); }
+        catch (Exception) when (IsDisposed || sequence != searchSequence) { }
     }
 
     private int? SelectedOrderId() =>
@@ -217,7 +297,7 @@ public sealed class ReturnsForm : Form
         {
             using var resp = await ApiClient.Http.GetAsync(Prefix + $"orders/{orderId}/returnable");
             var body = await resp.Content.ReadAsStringAsync();
-            if (seq != orderLoadSeq) return;
+            if (IsDisposed || seq != orderLoadSeq) return;
             if (!resp.IsSuccessStatusCode) { Info("⚠  " + (ApiMessage(body) ?? body), true); return; }
             using var doc = JsonDocument.Parse(body);
             var o = doc.RootElement.GetProperty("data").Clone();
@@ -411,6 +491,8 @@ public sealed class ReturnsForm : Form
         }
         detailGrid.DataSource = table;
         foreach (var hidden in new[] { "InspectionId", "ItemId" }) if (detailGrid.Columns.Contains(hidden)) detailGrid.Columns[hidden]!.Visible = false;
+        if (detailGrid.CurrentRow is null && detailGrid.Rows.Count > 0)
+            detailGrid.CurrentCell = detailGrid.Rows[0].Cells["Product"];
         SetState(detailState, null);
         UpdateReturnButtons();
     }
@@ -425,7 +507,8 @@ public sealed class ReturnsForm : Form
         var status = r is JsonElement e ? Str(e, "status") : "";
         receiveButton.Enabled = status == "AwaitingReceipt";
         inspectButton.Enabled = status == "Received";
-        decideButton.Enabled = IsManagerOrAdmin && status is "Inspected" or "Received";
+        decideButton.Enabled = IsManagerOrAdmin && SelectedInspectionId() is not null &&
+            SelectedDisposition() is "AwaitingDecision" or "Quarantined";
         cancelReturnButton.Enabled = IsManagerOrAdmin && status == "AwaitingReceipt" && r is JsonElement x && Str(x, "returnType") == "CustomerReturn";
     }
 

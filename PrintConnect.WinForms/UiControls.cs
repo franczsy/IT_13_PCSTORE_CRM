@@ -63,7 +63,7 @@ internal sealed class IconBadge : Control
         g.SmoothingMode = SmoothingMode.AntiAlias;
         var rect = new RectangleF(0, 0, Width - 1, Height - 1);
         using var path = CrmTheme.RoundedPath(rect, 9f * DeviceDpi / 96f);
-        using var fill = new SolidBrush(Color.FromArgb(48, accent));
+        using var fill = new SolidBrush(CrmTheme.Blend(Color.White, accent, 0.12f));   // pale tint of the accent
         g.FillPath(fill, path);
         using var font = symbolFont ? new Font(IconFont, Height * 0.46f, GraphicsUnit.Pixel)
                                     : new Font("Segoe UI", Height * 0.40f, FontStyle.Bold, GraphicsUnit.Pixel);
@@ -105,30 +105,31 @@ internal sealed class NavButton : Button
         float k = DeviceDpi / 96f;
         var rect = new RectangleF(0, 0, Width - 1, Height - 1);
         rect.Inflate(-2 * k, -2 * k);
+        // Light rail: active = pale purple with a purple accent bar and purple text; hover = faint purple.
         if (active || hover)
         {
-            using var path = CrmTheme.RoundedPath(rect, 10 * k);
-            using var fill = new SolidBrush(active ? Color.FromArgb(70, CrmTheme.Accent) : CrmTheme.Hover);
+            using var path = CrmTheme.RoundedPath(rect, 8 * k);
+            using var fill = new SolidBrush(active ? CrmTheme.Tint : CrmTheme.Hover);
             g.FillPath(fill, path);
         }
         if (active)
         {
-            using var bar = new SolidBrush(CrmTheme.Secondary);
+            using var bar = new SolidBrush(CrmTheme.Accent);
             using var barPath = CrmTheme.RoundedPath(new RectangleF(0, Height * 0.22f, 4 * k, Height * 0.56f), 2 * k);
             g.FillPath(bar, barPath);
         }
-        var color = active ? Color.White : hover ? CrmTheme.Text : Color.FromArgb(190, 203, 222);
-        int iconBox = (int)(46 * k);
+        var color = active ? CrmTheme.Accent : hover ? CrmTheme.Text : CrmTheme.Muted;
+        int iconBox = (int)(42 * k);
         using (var icon = new Font("Segoe MDL2 Assets", 15 * k, GraphicsUnit.Pixel))
-            TextRenderer.DrawText(g, Glyph, icon, new Rectangle((int)(10 * k), 0, iconBox, Height), active ? CrmTheme.Secondary : color,
+            TextRenderer.DrawText(g, Glyph, icon, new Rectangle((int)(8 * k), 0, iconBox, Height), color,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
-        using (var font = new Font("Segoe UI", 10f, active ? FontStyle.Bold : FontStyle.Regular))
-            TextRenderer.DrawText(g, Text, font, new Rectangle((int)(10 * k) + iconBox, 0, Width - iconBox - (int)(16 * k), Height), color,
+        using (var font = new Font(active ? "Segoe UI Semibold" : "Segoe UI", 10f))
+            TextRenderer.DrawText(g, Text, font, new Rectangle((int)(8 * k) + iconBox, 0, Width - iconBox - (int)(14 * k), Height), color,
                 TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding |
                 TextFormatFlags.NoPrefix); // Phase 8D: show "&" literally ("Returns & Rejections")
         if (Focused && ShowFocusCues)
         {
-            using var pen = new Pen(CrmTheme.Secondary) { DashStyle = DashStyle.Dot };
+            using var pen = new Pen(CrmTheme.Accent) { DashStyle = DashStyle.Dot };
             using var path = CrmTheme.RoundedPath(rect, 10 * k);
             g.DrawPath(pen, path);
         }
@@ -211,10 +212,10 @@ internal sealed class DarkScrollBar : Control
         var t = Track;
         float tw = Px(6);
         using (var trackPath = CrmTheme.RoundedPath(new RectangleF((Width - tw) / 2f, t.Top, tw, t.Height), tw / 2))
-        using (var trackBrush = new SolidBrush(CrmTheme.Input)) g.FillPath(trackBrush, trackPath);
+        using (var trackBrush = new SolidBrush(CrmTheme.Background)) g.FillPath(trackBrush, trackPath);
         var thumb = Thumb();
         using var thumbPath = CrmTheme.RoundedPath(thumb, thumb.Width / 2);
-        using var thumbBrush = new SolidBrush(dragging ? CrmTheme.Accent : hover ? CrmTheme.Secondary : Color.FromArgb(58, 92, 140));
+        using var thumbBrush = new SolidBrush(dragging ? CrmTheme.Accent : hover ? CrmTheme.Muted : Color.FromArgb(196, 205, 220));   // light thumb
         g.FillPath(thumbBrush, thumbPath);
     }
 
@@ -327,6 +328,161 @@ internal sealed class ThemedListBox : ListBox
             var cp = base.CreateParams;
             cp.Style &= ~(WS_VSCROLL | WS_HSCROLL);
             return cp;
+        }
+    }
+}
+
+/// <summary>Phase 10: rounded panel with the brand gradient (deep purple to purple), e.g. the Stock watch banner.</summary>
+internal sealed class GradientPanel : Panel
+{
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int Radius { get; set; } = 10;
+
+    public GradientPanel()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        BackColor = CrmTheme.AccentDeep;
+        ForeColor = Color.White;
+    }
+
+    // Painted in OnPaintBackground so transparent child labels show the gradient behind them.
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? CrmTheme.Background);
+        if (Width <= 1 || Height <= 1) return;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var rect = new RectangleF(0, 0, Width - 1, Height - 1);
+        using var path = CrmTheme.RoundedPath(rect, Radius * DeviceDpi / 96f);
+        using var brush = new LinearGradientBrush(new Rectangle(0, 0, Width, Height), CrmTheme.AccentDeep, CrmTheme.Accent, 24f);
+        g.FillPath(brush, path);
+    }
+}
+
+/// <summary>Phase 10: thin stock meter (on hand compared with the reorder level).</summary>
+internal sealed class StockMeter : Control
+{
+    private float fraction;
+    private Color fill = CrmTheme.Accent;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public float Fraction { get => fraction; set { fraction = Math.Clamp(value, 0f, 1f); Invalidate(); } }
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public Color Fill { get => fill; set { fill = value; Invalidate(); } }
+
+    public StockMeter()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        Height = (int)Math.Round(6 * DeviceDpi / 96.0);
+        AccessibleRole = AccessibleRole.ProgressBar;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? CrmTheme.Background);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float r = Height / 2f;
+        using (var track = CrmTheme.RoundedPath(new RectangleF(0, 0, Width - 1, Height - 1), r))
+        using (var trackBrush = new SolidBrush(CrmTheme.Border)) g.FillPath(trackBrush, track);
+        if (fraction <= 0) return;
+        using var bar = CrmTheme.RoundedPath(new RectangleF(0, 0, Math.Max(Height, (Width - 1) * fraction), Height - 1), r);
+        using var barBrush = new SolidBrush(fill);
+        g.FillPath(barBrush, bar);
+    }
+}
+
+/// <summary>
+/// Phase 10: optional 1-5 star rating input. Click a star to rate, click the same star again (or press Delete)
+/// to clear. Keyboard: Left/Right, 1-5. Value null = not rated.
+/// </summary>
+internal sealed class StarRating : Control
+{
+    private int? value;
+    private int hover;
+    internal static readonly Color StarColor = Color.FromArgb(202, 111, 13);   // amber, readable on white
+
+    public event EventHandler? ValueChanged;
+
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public int? Value
+    {
+        get => value;
+        set
+        {
+            var next = value is >= 1 and <= 5 ? value : null;
+            if (next == this.value) return;
+            this.value = next;
+            Invalidate();
+            AccessibleDescription = Describe(next);
+            ValueChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    internal static string Describe(int? rating) => rating is int r ? $"{r} of 5 stars" : "Not rated";
+    internal static string Stars(int? rating) => rating is int r ? new string('★', r) + new string('☆', 5 - r) : "";
+
+    public StarRating()
+    {
+        SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer |
+                 ControlStyles.ResizeRedraw | ControlStyles.Selectable, true);
+        TabStop = true;
+        Cursor = Cursors.Hand;
+        AccessibleRole = AccessibleRole.Slider;
+        AccessibleName = "Customer rating";
+        AccessibleDescription = Describe(null);
+        Height = (int)Math.Round(34 * DeviceDpi / 96.0);
+        Width = (int)Math.Round(300 * DeviceDpi / 96.0);
+    }
+
+    private float StarSize => Height * 0.82f;
+    private int StarAt(int x) { int i = (int)(x / (StarSize + 4)) + 1; return i is >= 1 and <= 5 ? i : 0; }
+
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); int s = StarAt(e.X); if (s != hover) { hover = s; Invalidate(); } }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = 0; Invalidate(); }
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus();
+        int s = StarAt(e.X);
+        if (s > 0) Value = Value == s ? null : s;
+    }
+    protected override bool IsInputKey(Keys keyData) => keyData is Keys.Left or Keys.Right || base.IsInputKey(keyData);
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Right) Value = Math.Min(5, (Value ?? 0) + 1);
+        else if (e.KeyCode == Keys.Left) Value = (Value ?? 0) <= 1 ? null : Value - 1;
+        else if (e.KeyCode is Keys.Delete or Keys.Back or Keys.D0 or Keys.NumPad0) Value = null;
+        else if (e.KeyCode is >= Keys.D1 and <= Keys.D5) Value = e.KeyCode - Keys.D0;
+        else if (e.KeyCode is >= Keys.NumPad1 and <= Keys.NumPad5) Value = e.KeyCode - Keys.NumPad0;
+    }
+    protected override void OnGotFocus(EventArgs e) { base.OnGotFocus(e); Invalidate(); }
+    protected override void OnLostFocus(EventArgs e) { base.OnLostFocus(e); Invalidate(); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? CrmTheme.Panel);
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+        int shown = hover > 0 ? hover : value ?? 0;
+        using var font = new Font("Segoe UI Symbol", StarSize * 0.78f, GraphicsUnit.Pixel);
+        for (int i = 1; i <= 5; i++)
+        {
+            var rect = new RectangleF((i - 1) * (StarSize + 4), (Height - StarSize) / 2f, StarSize, StarSize);
+            TextRenderer.DrawText(g, i <= shown ? "★" : "☆", font, Rectangle.Round(rect),
+                i <= shown ? StarColor : CrmTheme.Muted, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+        float textX = 5 * (StarSize + 4) + 6;
+        using var caption = new Font("Segoe UI", 9.5f);
+        TextRenderer.DrawText(g, hover > 0 ? Describe(hover) : Describe(value) + (value is null ? "" : "  ·  click again to clear"), caption,
+            new Rectangle((int)textX, 0, Math.Max(0, Width - (int)textX), Height), CrmTheme.Muted,
+            TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+        if (Focused && ShowFocusCues)
+        {
+            using var pen = new Pen(CrmTheme.Accent) { DashStyle = DashStyle.Dot };
+            g.DrawRectangle(pen, 0, 0, (int)(5 * (StarSize + 4)), Height - 1);
         }
     }
 }

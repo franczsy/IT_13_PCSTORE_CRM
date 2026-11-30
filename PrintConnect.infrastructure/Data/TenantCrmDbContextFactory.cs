@@ -1,4 +1,5 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Configuration;
 using Microsoft.EntityFrameworkCore.Design;
 
@@ -38,19 +39,22 @@ namespace PrintConnect.infrastructure.Data
             var userId = _configuration[$"TenantCredentials:{companyDb.CredentialKey}:UserId"];
             var password = _configuration[$"TenantCredentials:{companyDb.CredentialKey}:Password"];
 
-            string connectionString;
-
-            if (!string.IsNullOrEmpty(userId) && !string.IsNullOrEmpty(password))
+            var connection = new SqlConnectionStringBuilder
             {
-                connectionString = $"Server={companyDb.ServerName};Database={companyDb.DatabaseName};User Id={userId};Password={password};Encrypt=False;TrustServerCertificate=True;MultipleActiveResultSets=True;";
-            }
-            else
+                DataSource = companyDb.ServerName,
+                InitialCatalog = companyDb.DatabaseName,
+                TrustServerCertificate = true,
+                IntegratedSecurity = string.IsNullOrEmpty(userId) || string.IsNullOrEmpty(password)
+            };
+            if (!connection.IntegratedSecurity)
             {
-                connectionString = $"Server={companyDb.ServerName};Database={companyDb.DatabaseName};Trusted_Connection=True;TrustServerCertificate=True;";
+                connection.UserID = userId;
+                connection.Password = password;
+                connection.Encrypt = SqlConnectionEncryptOption.Optional;
+                connection.MultipleActiveResultSets = true;
             }
-
             var options = new DbContextOptionsBuilder<TenantCrmDbContext>()
-                .UseSqlServer(connectionString)
+                .UseSqlServer(connection.ConnectionString)
                 .Options;
 
             return new TenantCrmDbContext(options);

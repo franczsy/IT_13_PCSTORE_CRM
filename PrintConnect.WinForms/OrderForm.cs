@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Drawing;
@@ -281,9 +281,9 @@ public partial class OrderForm : Form
     {
         salesGrid.BackgroundColor = CrmTheme.Panel;
         salesGrid.DefaultCellStyle.BackColor = CrmTheme.Panel;
-        salesGrid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(19, 44, 82);
-        salesGrid.ColumnHeadersDefaultCellStyle.BackColor = CrmTheme.Panel;
-        salesGrid.ColumnHeadersDefaultCellStyle.SelectionBackColor = CrmTheme.Panel;
+        salesGrid.AlternatingRowsDefaultCellStyle.BackColor = CrmTheme.AltRow;
+        salesGrid.ColumnHeadersDefaultCellStyle.BackColor = CrmTheme.Background;
+        salesGrid.ColumnHeadersDefaultCellStyle.SelectionBackColor = CrmTheme.Background;
         salesGrid.ColumnHeadersDefaultCellStyle.ForeColor = CrmTheme.Muted;
         salesGrid.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI", 9, FontStyle.Bold);
         salesGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
@@ -295,6 +295,9 @@ public partial class OrderForm : Form
         salesGrid.ShowCellToolTips = true;
         CrmTheme.DoubleBuffer(salesGrid);
         salesGrid.DataBindingComplete += (_, _) => TidyColumns();
+        // Phase 10: when the card is narrower than every column's minimum, hide Customer ID, then Branch,
+        // so the Amount column is never cut off.
+        CrmTheme.AutoHideColumns(salesGrid, "Customer ID", "Branch");
         salesGrid.CellFormatting += FormatSalesCell;
         salesGrid.CellPainting += (_, e) =>
         {

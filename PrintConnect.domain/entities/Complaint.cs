@@ -13,4 +13,8 @@ public class Complaint
     public string Message { get; set; } = string.Empty;
     public string Status { get; set; } = "Open";
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
+
+    // Phase 10: last review change (status or details). NULL for complaints never edited.
+    public DateTime? UpdatedAt { get; set; }
+    public string? UpdatedByName { get; set; }
 }

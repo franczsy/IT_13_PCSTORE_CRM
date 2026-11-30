@@ -118,6 +118,9 @@ internal static class Program
 
         // ---------------- Phase 8D: ReturnsForm construction and action states (no API) ----------------
         ReturnsFormChecks();
+        StockAdjustmentChecks();
+        PlatformNavigationChecks();
+        Phase10Checks.Run(Check);
 
         foreach (var (ok, name, detail) in Results)
             Console.WriteLine($"{(ok ? "PASS" : "FAIL")}  {name}{(ok || detail.Length == 0 ? "" : "  -> " + detail)}");
@@ -134,6 +137,13 @@ internal static class Program
         using var form = new ReturnsForm();
         _ = form.Handle;
         Check("D: ReturnsForm constructs and lays out without an API", true);
+        var viewport = form.Controls[0].Controls.OfType<Panel>().Single(panel => panel.AutoScroll);
+        var board = (TableLayoutPanel)viewport.Controls[0];
+        form.ClientSize = new System.Drawing.Size(1280, 850);
+        Check("D: wide Returns window uses two columns", board.ColumnCount == 2 && board.RowCount == 2);
+        form.ClientSize = new System.Drawing.Size(760, 600);
+        Check("D: narrow Returns window stacks four cards in a scrollable view", board.ColumnCount == 1 &&
+            board.RowCount == 4 && board.Height > viewport.ClientSize.Height);
         T Fld<T>(string name) => (T)typeof(ReturnsForm).GetField(name, F)!.GetValue(form)!;
         void Set(string name, object? v) => typeof(ReturnsForm).GetField(name, F)!.SetValue(form, v);
         void Invoke(string name) => typeof(ReturnsForm).GetMethod(name, F)!.Invoke(form, null);
@@ -177,9 +187,148 @@ internal static class Program
         Check("D: inspected return lists one row per inspection line with its disposition",
             detail.Rows.Count == 2 && detail.Rows[0].Cells["Disposition"].Value?.ToString() == "AwaitingDecision" &&
             detail.Rows[1].Cells["Disposition"].Value?.ToString() == "Quarantined" && detail.Rows[1].Cells["InspectionId"].Value?.ToString() == "32");
+        detail.CurrentCell = detail.Rows[0].Cells["Product"];
         Check("D: Manager can decide an inspected return; Receive/Inspect off", Fld<Button>("decideButton").Enabled && !Fld<Button>("receiveButton").Enabled && !Fld<Button>("inspectButton").Enabled);
         SetRole("Staff"); Invoke("UpdateReturnButtons");
         Check("D: Staff cannot decide (button disabled; API also returns 403)", !Fld<Button>("decideButton").Enabled);
         SetRole("");
+    }
+
+private static void StockAdjustmentChecks()
+    {
+        var winForms = typeof(OrderForm).Assembly;
+        var dialogType = winForms.GetType("PrintConnect.WinForms.StockAdjustDialog")!;
+        var branchType = dialogType.GetNestedType("BranchItem", BindingFlags.NonPublic)!;
+        using var form = (Form)Activator.CreateInstance(dialogType, "tenant/1/", null, null)!;
+        T Field<T>(string name) => (T)dialogType.GetField(name, F)!.GetValue(form)!;
+        object? Invoke(string name, params object?[] args) => dialogType.GetMethod(name, F)!.Invoke(form, args);
+
+        var catalog = Field<List<(int, string, string)>>("Catalog");
+        catalog.Add((101, "CPU-1", "Ryzen"));
+        catalog.Add((102, "SSD-1", "NVMe drive"));
+        var branches = Array.CreateInstance(branchType, 2);
+        branches.SetValue(Activator.CreateInstance(branchType, 1, "MAIN", "Main branch"), 0);
+        branches.SetValue(Activator.CreateInstance(branchType, 2, "NORTH", "North branch"), 1);
+        var pending = new TaskCompletionSource<Dictionary<int, decimal>>();
+        dialogType.GetField("BranchStockLoader", F)!.SetValue(form, new Func<int, Task<Dictionary<int, decimal>>>(
+            id => id == 1 ? Task.FromResult(new Dictionary<int, decimal> { [101] = 5m }) : pending.Task));
+        Invoke("SetBranches", branches, 1);
+        var picker = Field<ComboBox>("productCombo");
+        var search = Field<TextBox>("search");
+        var branch = Field<ComboBox>("branchCombo");
+        var quantity = Field<NumericUpDown>("newQty");
+        var reason = Field<TextBox>("reason");
+        var save = Field<Button>("saveButton");
+        var difference = dialogType.GetProperty("Difference", F)!;
+
+        Check("D: stock adjustment lists both stocked and zero-stock products", picker.Items.Count == 2);
+        search.Text = "unknown-sku";
+        Check("D: no matching stock items clears selection and disables saving",
+            picker.Items.Count == 0 && picker.SelectedItem is null && !save.Enabled);
+        search.Text = "ssd-1";
+        Check("D: SKU search finds zero-stock products", picker.Items.Count == 1 && picker.SelectedItem?.ToString()?.Contains("out of stock") == true);
+        search.Text = "ryzen";
+        Check("D: product name search loads branch quantity", picker.Items.Count == 1 && quantity.Value == 5m);
+        quantity.Value = 10m;
+        Check("D: an absolute stock change previews the difference", (decimal)difference.GetValue(form)! == 5m);
+        Check("D: a quantity change needs a reason", Invoke("ValidateAdjustment")?.ToString()?.Contains("reason", StringComparison.OrdinalIgnoreCase) == true);
+        reason.Text = "Cycle count";
+        Check("D: explained adjustment is valid", Invoke("ValidateAdjustment") is null);
+        branch.SelectedIndex = 1;
+        Check("D: changing branches immediately clears stale quantities and disables saving", picker.Items.Count == 0 && !save.Enabled);
+        pending.SetResult(new Dictionary<int, decimal> { [101] = 2m });
+        Application.DoEvents();
+        Check("D: selected SKU reloads with the new branch quantity", picker.Items.Count == 1 && quantity.Value == 2m);
+    }
+
+    private static void PlatformNavigationChecks()
+    {
+        using var login = new LoginForm();
+        var platformType = typeof(OrderForm).Assembly.GetType("PrintConnect.WinForms.PlatformAdminForm")!;
+        using (var platform = (Form)Activator.CreateInstance(platformType, BindingFlags.Instance | BindingFlags.NonPublic,
+            null, [login], null)!)
+        {
+            _ = platform.Handle;
+            var tabs = (TabControl)platformType.GetField("tabs", F)!.GetValue(platform)!;
+            // Phase 9 adds Subscriptions and Terms & conditions after the Stage E tabs.
+            Check("E/9: Super Admin window has Companies, administrators, audit, subscriptions and terms",
+                tabs.TabPages.Cast<TabPage>().Select(page => page.Text).SequenceEqual(new[]
+                    { "Companies", "Company administrators", "Audit log", "Subscriptions", "Terms & conditions" }));
+        }
+        var roleProperty = typeof(ApiClient).GetProperty("TenantRole")!;
+        foreach (var role in new[] { "Admin", "Manager", "Staff" })
+        {
+            roleProperty.SetValue(null, role);
+            using var dashboard = new DashboardForm(login);
+            var buttons = (Dictionary<string, Button>)typeof(DashboardForm).GetField("navButtons", F)!.GetValue(dashboard)!;
+            // Phase 9: Managers get Reports (not the Admin Dashboard); Team for Manager/Admin; Business Settings for Admin.
+            Check($"E/9: {role} navigation matches role permissions", buttons.ContainsKey("Dashboard") == (role == "Admin") &&
+                buttons.ContainsKey("Reports") == (role != "Staff") &&
+                buttons.ContainsKey("Stock Transfers") == (role != "Staff") &&
+                buttons.ContainsKey("Team") == (role != "Staff") &&
+                buttons.ContainsKey("Business Settings") == (role == "Admin") &&
+                buttons.ContainsKey("Leads & Follow-ups") && buttons.ContainsKey("Promotions") && buttons.ContainsKey("Customers") &&
+                buttons.ContainsKey("Returns & Rejections") && !buttons.ContainsKey("Super Admin"));
+        }
+        Phase9ScreenChecks(roleProperty);
+        ApiClient.Logout();
+    }
+
+    // Phase 9: the new screens construct without an API (data loads on Shown) and gate actions by role.
+    // These are UI hints only; the LocalDB harness proves the API rejects the same actions.
+    private static void Phase9ScreenChecks(PropertyInfo roleProperty)
+    {
+        var asm = typeof(OrderForm).Assembly;
+        Form Make(string name) => (Form)Activator.CreateInstance(asm.GetType("PrintConnect.WinForms." + name)!, true)!;
+        bool Enabled(Form form, string field) => ((Button)form.GetType().GetField(field, F)!.GetValue(form)!).Enabled;
+        object? Value(Form form, string field) => form.GetType().GetField(field, F)!.GetValue(form);
+
+        foreach (var role in new[] { "Admin", "Manager", "Staff" })
+        {
+            roleProperty.SetValue(null, role);
+            bool manager = role != "Staff", admin = role == "Admin";
+
+            using (var customers = new CustomersForm())
+            {
+                _ = customers.Handle;
+                Check($"9: {role} Customers: New always on; Edit and Staff Access only for Manager/Admin",
+                    Enabled(customers, "newButton") && Enabled(customers, "editButton") == manager && Enabled(customers, "accessButton") == manager);
+            }
+            using (var leads = Make("LeadsForm"))
+            {
+                _ = leads.Handle;
+                Check($"9: {role} Leads: create/assign/reassign only for Manager/Admin; stage, schedule and complete for everyone",
+                    Enabled(leads, "newLeadButton") == manager && Enabled(leads, "editLeadButton") == manager && Enabled(leads, "editFollowUpButton") == manager &&
+                    Enabled(leads, "stageButton") && Enabled(leads, "newFollowUpButton") && Enabled(leads, "progressButton"));
+            }
+            using (var promotions = Make("PromotionsForm"))
+            {
+                _ = promotions.Handle;
+                Check($"9: {role} Promotions: manage for Manager/Admin; retention workflow only for Admin",
+                    Enabled(promotions, "newButton") == manager && Enabled(promotions, "activateButton") == manager &&
+                    (Value(promotions, "outreachButton") is not null) == admin && (Value(promotions, "retentionGrid") is not null) == admin);
+            }
+            if (manager)
+                using (var team = Make("TeamForm"))
+                {
+                    _ = team.Handle;
+                    Check($"9: {role} Team: add enabled; role/deactivate wait for a manageable selection",
+                        Enabled(team, "addButton") && !Enabled(team, "roleButton") && !Enabled(team, "statusButton"));
+                }
+            if (admin)
+                using (var settings = Make("BusinessSettingsForm"))
+                {
+                    _ = settings.Handle;
+                    Check("9: Admin Business Settings: edit and terms review enabled", Enabled(settings, "editButton") && Enabled(settings, "termsButton"));
+                }
+            if (manager)
+                using (var reports = new ReportsForm())
+                {
+                    _ = reports.Handle;
+                    var types = ((ComboBox)typeof(ReportsForm).GetField("reportType", F)!.GetValue(reports)!).Items.Cast<object>().Select(o => o.ToString()).ToList();
+                    Check($"9: {role} Reports: Staff Performance only for Admin", types.Contains("Staff Performance") == admin && types.Contains("Sales"));
+                }
+        }
+        roleProperty.SetValue(null, "");
     }
 }
